@@ -7,7 +7,7 @@ import { createPortal } from 'react-dom';
 import type { DocMeta } from '../lib/types';
 import {
   BooksIcon, CheckIcon, ChevronIcon, DownloadIcon, FolderMoveIcon, FolderPlusIcon, MarkIcon, MoonIcon, PlusIcon, ShieldIcon,
-  BoltIcon, ToolsIcon, VibrateIcon, SparkIcon, StarIcon, SunIcon, TrashIcon, UploadIcon, UserIcon, PencilIcon,
+  BoltIcon, ToolsIcon, VibrateIcon, SparkIcon, StarIcon, SunIcon, TrashIcon, UploadIcon, UserIcon, PencilIcon, ShareIcon, CodeIcon,
 } from './icons';
 import { useSyncStatus } from '../lib/sync/useSync';
 import { InstallChip } from './PwaBits';
@@ -79,23 +79,25 @@ function Row({ icon, title, sub, onClick, danger, label }: { icon: React.ReactNo
 }
 
 /** What the plus adds: files, a note, a folder. */
-export function AddSheet({ onFiles, onNote, onFolder, onClose }: { onFiles: () => void; onNote: () => void; onFolder?: () => void; onClose: () => void }) {
+export function AddSheet({ onFiles, onNote, onFolder, onCode, onClose }: { onFiles: () => void; onNote: () => void; onFolder?: () => void; onCode?: () => void; onClose: () => void }) {
   return (
     <Sheet title={t('Add something')} onClose={onClose} label={t('Add something')}>
       <Row icon={<UploadIcon />} title={t('Add files')} sub={t('PDF, Office files, text, pictures')} onClick={onFiles} />
       <Row icon={<PencilIcon />} title={t('New note')} sub={t('Blank, lined, squared or dotted paper')} onClick={onNote} label={t('New note')} />
       {onFolder && <Row icon={<FolderPlusIcon />} title={t('New folder')} sub={t('Group notes by course or client')} onClick={onFolder} />}
+      {onCode && <Row icon={<CodeIcon />} title={t('Enter a code')} sub={t('A document or library a friend shared')} onClick={onCode} />}
     </Sheet>
   );
 }
 
 /** The actions of one document (the three dots on its card). */
-export function BookSheet({ doc, canMove, onStar, onMove, onDownload, onRemove, onClose }: {
+export function BookSheet({ doc, canMove, onStar, onMove, onDownload, onShare, onRemove, onClose }: {
   doc: DocMeta;
   canMove: boolean;
   onStar: () => void;
   onMove: () => void;
   onDownload: () => void;
+  onShare: () => void;
   onRemove: () => void;
   onClose: () => void;
 }) {
@@ -104,6 +106,7 @@ export function BookSheet({ doc, canMove, onStar, onMove, onDownload, onRemove, 
       <Row icon={<StarIcon />} title={doc.starred ? t('Remove the star') : t('Star')} onClick={onStar} />
       {canMove && <Row icon={<FolderMoveIcon />} title={t('Move to a folder')} onClick={onMove} />}
       <Row icon={<DownloadIcon />} title={t('Download')} onClick={onDownload} />
+      <Row icon={<ShareIcon />} title={t('Share with a code')} sub={t('Someone else adds it to their library')} onClick={onShare} />
       <Row icon={<TrashIcon />} title={t('Remove from this device')} onClick={onRemove} danger />
     </Sheet>
   );
@@ -288,6 +291,11 @@ export function MePage({ dark, onTheme, docCount, onTour }: { dark: boolean; onT
             <span className={`switch${touch ? ' on' : ''}`} aria-hidden="true" />
           </button>
         )}
+        <button className="me-row" onClick={() => window.dispatchEvent(new CustomEvent('leafpage:share', { detail: 'center' }))}>
+          <span className="me-row-icon"><ShareIcon /></span>
+          <span className="me-row-text"><span className="me-row-title">{t('Share')}</span><span className="me-row-sub">{t('Your library with friends, or a code from someone')}</span></span>
+          <span className="sheet-row-go" aria-hidden="true"><ChevronIcon /></span>
+        </button>
         {onTour && (
           <button className="me-row" onClick={onTour}>
             <span className="me-row-icon"><SparkIcon /></span>

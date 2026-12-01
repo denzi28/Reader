@@ -252,12 +252,19 @@ button:disabled { cursor: default; }
   position: absolute;
   top: 6px;
   right: 6px;
+  left: 6px;
   display: flex;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: 4px;
+  pointer-events: none;
 }
+.book-tools > * { pointer-events: auto; }
 .book-tool {
-  width: 34px;
-  height: 34px;
+  /* Five fit on a narrow card: they shrink together rather than run off it. */
+  flex: 0 1 32px;
+  min-width: 24px;
+  aspect-ratio: 1;
+  padding: 0;
   display: grid;
   place-items: center;
   border: 0;
@@ -439,7 +446,7 @@ mark {
 .view-list .cover-marks, .view-list .cover-cloud { display: none; }
 .view-list .cover-progress { left: 4px; right: 4px; bottom: 4px; height: 3px; }
 .view-list .book-name { -webkit-line-clamp: 1; }
-.view-list .book-tools { top: 50%; right: 0.6rem; transform: translateY(-50%); }
+.view-list .book-tools { top: 50%; right: 0.6rem; left: auto; transform: translateY(-50%); }
 .view-list .book-tool { opacity: 1; transform: none; box-shadow: none; background: none; }
 @media (hover: hover) { .view-list .book-tool:hover { background: var(--line); } }
 
@@ -3984,3 +3991,47 @@ button.me-row { cursor: pointer; }
 /* Sideways on a phone: the pen button in the top bar puts the block of tools away and brings it back. */
 .viewer.tools-off .toolbar-wrap.dock.compact { display: none; }
 .viewer .topbar.phone-topbar .icon-button.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+
+/* ---- share codes ---- */
+.share-sheet { gap: 0.8rem; }
+.share-lead { margin: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.45; }
+.share-switch { padding: 0.75rem 0.9rem; border: 1px solid var(--line); border-radius: 14px; }
+.share-switch:disabled { opacity: 0.6; }
+.share-code { display: grid; justify-items: center; gap: 0.55rem; padding: 1rem 0.8rem 0.9rem; border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 18px; background: color-mix(in srgb, var(--accent) 7%, transparent); text-align: center; animation: rise 0.35s var(--ease) both; }
+.share-code-text { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: clamp(1.7rem, 8vw, 2.3rem); font-weight: 700; letter-spacing: 0.12em; color: var(--ink); user-select: all; }
+.share-code-note { margin: 0; color: var(--muted); font-size: 0.82rem; }
+.share-code-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; }
+.share-bar { width: min(260px, 80%); height: 6px; overflow: hidden; border-radius: 3px; background: var(--line); }
+.share-bar i { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width 0.3s var(--ease); }
+.share-input { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; font-size: 1.4rem !important; letter-spacing: 0.14em; text-align: center; text-transform: uppercase; }
+.share-enter { display: grid; gap: 0.8rem; }
+.share-preview { display: grid; gap: 0.6rem; }
+.share-from { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem; margin: 0; color: var(--muted); }
+.share-from b { color: var(--accent); font-size: 0.72rem; letter-spacing: 0.1em; text-transform: uppercase; }
+.share-items { display: grid; gap: 0.3rem; margin: 0; padding: 0; list-style: none; }
+.share-items li { display: flex; align-items: baseline; gap: 0.5rem; padding: 0.5rem 0.7rem; border-radius: 10px; background: color-mix(in srgb, var(--ink) 4%, transparent); font-family: var(--serif); font-weight: 600; overflow-wrap: anywhere; }
+.share-items em { margin-left: auto; flex: none; color: var(--accent); font-family: var(--sans, inherit); font-size: 0.72rem; font-style: normal; font-weight: 700; }
+.share-items .share-more { background: none; color: var(--muted); font-family: inherit; font-weight: 400; }
+.share-facts { margin: 0; color: var(--muted); font-size: 0.82rem; }
+.share-back { justify-self: center; padding: 0.3rem 0.6rem; border: 0; background: none; color: var(--muted); font-size: 0.85rem; text-decoration: underline; }
+.share-done { display: grid; justify-items: center; gap: 0.7rem; padding: 0.6rem 0 0.2rem; text-align: center; }
+.share-done p { margin: 0; font-family: var(--serif); font-size: 1.05rem; line-height: 1.4; }
+.share-done-mark { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); animation: pip-in 0.4s var(--spring) both; }
+.share-done-mark svg { width: 28px; height: 28px; }
+.share-center { display: grid; gap: 0.9rem; }
+.share-block { display: grid; gap: 0.6rem; }
+.share-block .tool-label { margin: 0.2rem 0 0; }
+.share-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.3rem 0.9rem; }
+.share-links button { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.35rem 0.2rem; border: 0; background: none; color: var(--accent); font-size: 0.86rem; font-weight: 600; }
+.share-links button svg { width: 16px; height: 16px; }
+.share-links .danger { color: var(--danger, #b3261e); }
+.share-small, .share-warn { margin: 0; color: var(--muted); font-size: 0.78rem; line-height: 1.4; text-align: center; }
+.share-warn { color: var(--danger, #b3261e); }
+.share-follows { display: grid; gap: 0.4rem; margin: 0; padding: 0; list-style: none; }
+.share-follows li { display: flex; align-items: center; justify-content: space-between; gap: 0.7rem; padding: 0.55rem 0.7rem; border: 1px solid var(--line); border-radius: 12px; }
+.share-follows li > span { display: grid; min-width: 0; }
+.share-follows b { font-family: var(--serif); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-follows small { color: var(--muted); font-size: 0.78rem; }
+.share-signin { display: grid; justify-items: center; gap: 0.7rem; text-align: center; }
+.share-signin p { margin: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.45; }
+@media (max-width: 520px) { .share-sheet { max-height: 92dvh; overflow-y: auto; } }

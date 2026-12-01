@@ -6,7 +6,7 @@ import { useSyncStatus } from '../lib/sync/useSync';
 import { InstallChip } from './PwaBits';
 import { PlanCard } from './Paywall';
 import { setFast, useFast } from '../lib/fastMode';
-import { AlertIcon, BoltIcon, CloudIcon, MoonIcon, SparkIcon, SunIcon, SyncIcon, UserIcon } from './icons';
+import { AlertIcon, BoltIcon, CloudIcon, MoonIcon, ShareIcon, SparkIcon, SunIcon, SyncIcon, UserIcon } from './icons';
 
 const LABEL: Record<SyncStatus['state'], string> = {
   off: t('Sign in with Google'),
@@ -215,6 +215,11 @@ export function AccountMenu({ dark, onTheme, docCount, onTour }: { dark: boolean
             <span className="account-sync"><BoltIcon />{t('Fast mode')}</span>
             <i className={`account-switch${fast ? ' on' : ''}`} aria-hidden="true" />
           </button>
+          {signedIn && (
+            <button role="menuitem" className="account-row" onClick={() => { setOpen(false); window.dispatchEvent(new CustomEvent('leafpage:share', { detail: 'center' })); }}>
+              <span className="account-sync"><ShareIcon />{t('Share and codes')}</span>
+            </button>
+          )}
           {onTour && (
             <button role="menuitem" className="account-row" onClick={() => { setOpen(false); onTour(); }}>
               <span className="account-sync"><SparkIcon />{t('How it works')}</span>

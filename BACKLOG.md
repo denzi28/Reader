@@ -34,6 +34,15 @@ try it. It needs a build from the GitHub workflow (PWABuilder cannot add the fil
 the upload key (`ANDROID_KEYSTORE_B64` and the two passwords) as repository secrets.
 Open question: whether the phone's Chrome version hands opened files to a Trusted Web Activity.
 
+## Share codes (built 1 Dec)
+
+- Followed libraries are remembered per device (localStorage), not in Drive: following on a phone doesn't follow on the
+  tablet (the documents still reach it through Drive).
+- Not limited per person: someone could fill the 1 GB store with many document codes. Add a cap per account if it happens.
+- Play Console: Data safety must say that files and docs (and the first name) are collected when the user shares, stored
+  encrypted in transit, deletable (7 days / turning sharing off).
+- Book mode's menu has no "Share with a code" yet (the card's button works for books).
+
 ## Later
 
 - Premium: announcement screen, Play Billing, `reader_plans` migration (needs approval before it

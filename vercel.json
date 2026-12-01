@@ -1,6 +1,10 @@
 {
   "rewrites": [
     {
+      "source": "/api/auth/share/:action",
+      "destination": "/api/share?action=:action"
+    },
+    {
       "source": "/api/auth/:action",
       "destination": "/api/auth?action=:action"
     }

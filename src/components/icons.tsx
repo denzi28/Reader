@@ -416,3 +416,19 @@ export const VibrateIcon = () => (
     <path d="M4.5 8.5v7M19.5 8.5v7M2 10.5v3M22 10.5v3" />
   </Icon>
 );
+
+export const ShareIcon = () => (
+  <Icon>
+    <circle cx="18" cy="5.5" r="2.5" />
+    <circle cx="6" cy="12" r="2.5" />
+    <circle cx="18" cy="18.5" r="2.5" />
+    <path d="M8.2 10.8l7.6-4.1M8.2 13.2l7.6 4.1" />
+  </Icon>
+);
+
+export const CodeIcon = () => (
+  <Icon>
+    <rect x="3" y="6" width="18" height="12" rx="3" />
+    <path d="M7 12h.01M10.5 12h.01M14 12h.01M17.5 12h.01" strokeWidth="2.4" />
+  </Icon>
+);

@@ -12,8 +12,16 @@ function looksLikePdf(buf: ArrayBuffer) {
   return head.includes('%PDF-');
 }
 
+interface ImportOptions {
+  localOnly?: boolean;
+  /** Not counted against the free plan (a note made for a page). */
+  unmetered?: boolean;
+  /** Keep this id and name (a document received from someone, whose ink is keyed by its id there). */
+  as?: { id: string; name: string };
+}
+
 /** Adds a PDF (or a Word, Excel or PowerPoint file, made into one) to the library, filed in `folder` when one is given. */
-export async function importPdf(original: File, folder?: string, options: { localOnly?: boolean; /** Not counted against the free plan (a note made for a page). */ unmetered?: boolean } = {}): Promise<DocMeta> {
+export async function importPdf(original: File, folder?: string, options: ImportOptions = {}): Promise<DocMeta> {
   let file = original;
   let buf = await file.arrayBuffer();
   const { looksLikeEpub } = await import('./book/epub');
@@ -25,7 +33,7 @@ export async function importPdf(original: File, folder?: string, options: { loca
     buf = await file.arrayBuffer();
   }
 
-  const id = await fileId(buf);
+  const id = options.as?.id ?? (await fileId(buf));
   const existing = await getMeta(id);
   if (existing && !existing.deleted) {
     if (existing.cloudOnly) {
@@ -53,7 +61,7 @@ export async function importPdf(original: File, folder?: string, options: { loca
     const now = Date.now();
     const meta: DocMeta = {
       id,
-      name: file.name.replace(/\.pdf$/i, ''),
+      name: options.as?.name ?? file.name.replace(/\.pdf$/i, ''),
       size: file.size,
       pages: pdf.numPages,
       addedAt: now,
@@ -77,14 +85,14 @@ export async function importPdf(original: File, folder?: string, options: { loca
 }
 
 /** Adds an ePub book: its title, author and cover come from the file. */
-async function importEpub(id: string, file: File, buf: ArrayBuffer, folder: string | undefined, options: { localOnly?: boolean }): Promise<DocMeta> {
+async function importEpub(id: string, file: File, buf: ArrayBuffer, folder: string | undefined, options: ImportOptions): Promise<DocMeta> {
   const { readEpub } = await import('./book/epub');
   const { coverThumbnail } = await import('./book/cover');
   const blob = new Blob([buf], { type: 'application/epub+zip' });
   const epub = await readEpub(blob);
   try {
     const now = Date.now();
-    const title = epub.book.title === 'Untitled book' ? file.name.replace(/\.epub$/i, '') : epub.book.title;
+    const title = options.as?.name ?? (epub.book.title === 'Untitled book' ? file.name.replace(/\.epub$/i, '') : epub.book.title);
     const meta: DocMeta = {
       id,
       name: title,

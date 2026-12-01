@@ -1,0 +1,607 @@
+// Share codes: hand documents (with their ink, book marks and page notes) to
+// someone as a short code, or keep the whole library shared under one code
+// that friends follow. Whoever opens a code gets their own copies: their
+// changes stay theirs, and a followed library only adds what is new.
+// The server side is api/share.ts.
+import { fileId } from './hash';
+import { t } from './i18n';
+import { assertRoom } from './plan';
+import {
+  createFolder, currentSpace, getDocFile, getFolderLog, getInkLog, getInkStamps, getMeta, listDocs, markPdfChanged,
+  mergeInk, onLocalChange, patchMeta, putDocFile, requestPersistence, saveDoc,
+} from './storage';
+import type { DocMeta, InkLog } from './types';
+
+const API = '/api/auth/share';
+const MB = 1024 * 1024;
+export const DOC_LIMIT = 100 * MB;
+export const LIBRARY_LIMIT = 300 * MB;
+
+export interface ShareItem {
+  id: string;
+  name: string;
+  kind?: 'epub' | 'note';
+  pages: number;
+  author?: string;
+  notebook?: boolean;
+  attached?: { doc: string; page: number; name: string };
+  at: number;
+  fp?: string;
+  file: string;
+  size: number;
+  ink?: string;
+  inkSize?: number;
+  inkAt?: number;
+}
+
+export interface Manifest {
+  code: string;
+  kind: 'doc' | 'lib';
+  by?: string;
+  created: number;
+  updated: number;
+  expires?: number;
+  items: ShareItem[];
+}
+
+/** "ABCD2345" → "ABCD-2345". */
+export const showCode = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
+/** What someone typed, as a code, or null when it can't be one. */
+export function cleanCode(raw: string) {
+  const code = raw.toUpperCase().replace(/[^0-9A-Z]/g, '');
+  return /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/.test(code) ? code : null;
+}
+
+// ---- talking to the server -------------------------------------------------
+export class ShareError extends Error {
+  constructor(public code: string, message: string) {
+    super(message);
+  }
+}
+
+function explain(code: string, limit?: number) {
+  switch (code) {
+    case 'signed_out': return t('Sign in with Google to share.');
+    case 'not_found': return t('No share has this code. Check it again; a document code also stops working after 7 days.');
+    case 'too_big': return t('That is more than {n} MB, the most one code can hold.', { n: Math.round((limit ?? DOC_LIMIT) / MB) });
+    case 'not_sharing': return t('Your library is not being shared.');
+    case 'offline': return t('You are offline. Try again when you are connected.');
+    default: return t('Sharing is not available right now. Try again in a little while.');
+  }
+}
+
+async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new ShareError('offline', explain('offline'));
+  let res: Response;
+  try {
+    res = await fetch(`${API}/${path}`, {
+      credentials: 'same-origin',
+      ...init,
+      headers: { 'x-reader': '1', ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
+    });
+  } catch {
+    throw new ShareError('offline', explain('offline'));
+  }
+  const body = (await res.json().catch(() => ({}))) as T & { error?: string; limit?: number };
+  if (!res.ok) throw new ShareError(body.error ?? 'unavailable', explain(body.error ?? 'unavailable', body.limit));
+  return body;
+}
+
+const post = <T>(path: string, body?: unknown) => call<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+
+const TYPES: Record<string, string> = { pdf: 'application/pdf', epub: 'application/epub+zip', md: 'text/markdown', json: 'application/json' };
+
+/** Sends one file straight to the share store; returns where it is. */
+async function upload(prefix: 'd' | 'l', name: string, data: Blob, ext: keyof typeof TYPES, onBytes?: (n: number) => void) {
+  const { upload: put } = await import('@vercel/blob/client');
+  const blob = data.type === TYPES[ext] ? data : new Blob([data], { type: TYPES[ext] });
+  try {
+    const out = await put(`${prefix}/${name.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'file'}.${ext}`, blob, {
+      access: 'public',
+      handleUploadUrl: `${API}/upload`,
+      clientPayload: prefix,
+      headers: { 'x-reader': '1' },
+      contentType: TYPES[ext],
+      multipart: blob.size > 20 * MB,
+      onUploadProgress: onBytes ? (e) => onBytes(e.loaded) : undefined,
+    });
+    return out.url;
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new ShareError('offline', explain('offline'));
+    const text = err instanceof Error ? err.message : '';
+    throw new ShareError(/401|signed_out/.test(text) ? 'signed_out' : 'unavailable', explain(/401|signed_out/.test(text) ? 'signed_out' : 'unavailable'));
+  }
+}
+
+async function download(url: string) {
+  let res: Response;
+  try {
+    res = await fetch(url, { cache: 'no-store' });
+  } catch {
+    throw new ShareError('offline', explain('offline'));
+  }
+  if (!res.ok) throw new ShareError('not_found', t('A file in this share is no longer there.'));
+  return res.blob();
+}
+
+// ---- what goes out -----------------------------------------------------------
+/** The file of a document, brought down from Drive first when it lives only there. */
+async function fileOf(meta: DocMeta) {
+  let file = await getDocFile(meta.id);
+  if (!file && meta.cloudOnly) {
+    const { downloadPdf } = await import('./sync/engine');
+    await downloadPdf(meta.id);
+    file = await getDocFile(meta.id);
+  }
+  if (!file) throw new ShareError('missing', t('“{name}” is not on this device yet.', { name: meta.name }));
+  return file;
+}
+
+const extOf = (meta: DocMeta) => (meta.kind === 'note' ? 'md' : meta.kind === 'epub' ? 'epub' : 'pdf');
+
+/** Changes when the file itself does (not when it is merely opened). */
+async function fingerprint(meta: DocMeta) {
+  if (meta.kind === 'note') {
+    const file = await getDocFile(meta.id);
+    if (file) return `n${(await fileId(await file.arrayBuffer())).slice(0, 16)}`;
+    return `n${meta.size}.${meta.words ?? 0}`;
+  }
+  return `${meta.size}.${meta.pages}`;
+}
+
+function inkCount(log: InkLog) {
+  let n = 0;
+  for (const e of Object.values(log)) if (!e.d) n++;
+  return n;
+}
+
+/** The first name of whoever is signed in, shown to the people who open a code. */
+async function myName() {
+  const { getStatus } = await import('./sync/engine');
+  const s = getStatus();
+  return (s.name ?? '').trim().split(/\s+/)[0] || undefined;
+}
+
+/** A document and the notes made for its pages. */
+export async function withPageNotes(meta: DocMeta) {
+  const docs = await listDocs();
+  return [meta, ...docs.filter((d) => d.attached?.doc === meta.id)];
+}
+
+export interface Progress { done: number; total: number }
+
+/**
+ * Makes a code for these documents (their ink and page notes too, when
+ * `withNotes`). It works for 7 days.
+ */
+export async function shareDocs(metas: DocMeta[], withNotes: boolean, onProgress?: (p: Progress) => void) {
+  const list = withNotes ? metas : metas.filter((m) => !m.attached);
+  const files = await Promise.all(list.map(fileOf));
+  const total = files.reduce((n, f) => n + f.size, 0);
+  if (total > DOC_LIMIT) throw new ShareError('too_big', explain('too_big', DOC_LIMIT));
+  let sent = 0;
+  const items: Omit<ShareItem, 'size'>[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const meta = list[i];
+    const base = sent;
+    const url = await upload('d', meta.id.slice(0, 16), files[i], extOf(meta), (n) => onProgress?.({ done: base + n, total }));
+    sent += files[i].size;
+    const item: Omit<ShareItem, 'size'> = describe(meta, url, await fingerprint(meta));
+    if (withNotes) {
+      const log = await getInkLog(meta.id);
+      if (inkCount(log)) {
+        item.ink = await upload('d', `${meta.id.slice(0, 16)}-ink`, new Blob([JSON.stringify(log)]), 'json');
+        item.inkAt = (await getInkStamps([meta.id])).get(meta.id) ?? Date.now();
+      }
+    }
+    items.push(item);
+  }
+  onProgress?.({ done: total, total });
+  return post<{ code: string; expires: number }>('doc', { by: await myName(), items });
+}
+
+function describe(meta: DocMeta, file: string, fp: string): Omit<ShareItem, 'size'> {
+  return {
+    id: meta.id,
+    name: meta.name,
+    ...(meta.kind ? { kind: meta.kind } : {}),
+    pages: meta.pages,
+    ...(meta.author ? { author: meta.author } : {}),
+    ...(meta.notebook ? { notebook: true } : {}),
+    ...(meta.attached ? { attached: meta.attached } : {}),
+    at: meta.updatedAt ?? meta.addedAt,
+    fp,
+    file,
+  };
+}
+
+// ---- what comes in -----------------------------------------------------------
+export function fetchShare(code: string) {
+  return call<Manifest>(`get?code=${encodeURIComponent(code)}`);
+}
+
+/** What this device remembers of a followed library. */
+export interface Follow {
+  code: string;
+  by?: string;
+  /** The folder its documents go into. */
+  folder?: string;
+  since: number;
+  checkedAt?: number;
+  /** The code stopped working (the sharer stopped or made a new one). */
+  ended?: boolean;
+  /** Per document: the file and ink last taken from it, and the note text as it arrived. */
+  seen: Record<string, { fp?: string; inkAt?: number; local?: string }>;
+}
+
+const followsKey = () => `reader.follows.${currentSpace()}`;
+export function getFollows(): Follow[] {
+  try {
+    return JSON.parse(localStorage.getItem(followsKey()) ?? '[]') as Follow[];
+  } catch {
+    return [];
+  }
+}
+function putFollows(list: Follow[]) {
+  try {
+    localStorage.setItem(followsKey(), JSON.stringify(list));
+  } catch { /* full or blocked: it is only lost on this device */ }
+  changed();
+}
+
+/** Every document id that came from someone else's library (never shared on). */
+function followedIds() {
+  const out = new Set<string>();
+  for (const f of getFollows()) for (const id of Object.keys(f.seen)) out.add(id);
+  return out;
+}
+
+const listeners = new Set<() => void>();
+const changed = () => listeners.forEach((fn) => fn());
+export function onShareChange(fn: () => void) {
+  listeners.add(fn);
+  return () => { listeners.delete(fn); };
+}
+
+/** What a received document's file looks like now, to tell whether it was changed here. */
+async function localFingerprint(meta: DocMeta) {
+  return fingerprint(meta);
+}
+
+interface ReceiveResult { added: number; updated: number; ids: string[] }
+
+/**
+ * Brings what a code holds into this library as the reader's own copies.
+ * Ink is merged in (their own marks stay); a file is only replaced when it
+ * changed there and was not changed here. `follow` keeps track for later.
+ */
+export async function receive(m: Manifest, options: { folder?: string; follow?: Follow; onProgress?: (p: Progress) => void } = {}): Promise<ReceiveResult> {
+  const { follow, onProgress } = options;
+  const out: ReceiveResult = { added: 0, updated: 0, ids: [] };
+  // Documents first, so the notes made for their pages find them.
+  const items = [...m.items].sort((a, b) => Number(Boolean(a.attached)) - Number(Boolean(b.attached)));
+  const total = items.reduce((n, i) => n + i.size + (i.inkSize ?? 0), 0);
+  let done = 0;
+  for (const item of items) {
+    const seen = follow?.seen[item.id];
+    let local = await getMeta(item.id);
+    let touched = false;
+    if (follow && seen && local?.deleted) { done += item.size + (item.inkSize ?? 0); continue; } // removed here: stays removed
+    if (!local || local.deleted) {
+      const blob = await download(item.file);
+      await addReceived(item, blob, options.folder);
+      local = await getMeta(item.id);
+      out.added++;
+      touched = true;
+    } else if (follow && seen && item.fp && item.fp !== seen.fp && (await localFingerprint(local)) === seen.local) {
+      // Changed there, untouched here: take the new version.
+      const blob = await download(item.file);
+      await replaceFile(item, blob);
+      local = await getMeta(item.id);
+      out.updated++;
+      touched = true;
+    }
+    done += item.size;
+    onProgress?.({ done, total });
+    if (item.ink && (!seen || (item.inkAt ?? 0) > (seen.inkAt ?? 0))) {
+      const log = JSON.parse(await (await download(item.ink)).text()) as InkLog;
+      if (await mergeInk(item.id, log)) {
+        if (!touched) out.updated++;
+        touched = true;
+      }
+    }
+    done += item.inkSize ?? 0;
+    onProgress?.({ done, total });
+    if (follow && local) follow.seen[item.id] = { fp: item.fp, inkAt: item.inkAt ?? seen?.inkAt, local: await localFingerprint(local) };
+    if (touched) out.ids.push(item.id);
+  }
+  // Send what arrived on to Drive (ink merged in doesn't announce itself).
+  void import('./sync/engine').then(({ syncDoc }) => { for (const id of out.ids) void syncDoc(id); });
+  requestPersistence();
+  return out;
+}
+
+async function addReceived(item: ShareItem, blob: Blob, folder: string | undefined) {
+  // A note made for a page only keeps that link when the page's document is here.
+  const target = item.attached ? await getMeta(item.attached.doc) : undefined;
+  const attached = target && !target.deleted ? item.attached : undefined;
+  if (item.kind === 'note') {
+    if (!attached) await assertRoom();
+    const { noteThumbnail, wordCount, previewOf, NOTE_TYPE } = await import('./typedNote');
+    const text = await blob.text();
+    const now = Date.now();
+    const meta: DocMeta = {
+      id: item.id,
+      name: item.name,
+      kind: 'note',
+      size: blob.size,
+      pages: 1,
+      words: wordCount(text),
+      preview: previewOf(text),
+      addedAt: now,
+      openedAt: now,
+      lastPage: 0,
+      folder: attached ? undefined : folder,
+      ...(attached ? { attached } : {}),
+      thumb: await noteThumbnail(item.name, text).catch(() => undefined),
+    };
+    await saveDoc(meta, new Blob([text], { type: NOTE_TYPE }));
+    return;
+  }
+  const { importPdf } = await import('./importPdf');
+  const ext = item.kind === 'epub' ? 'epub' : 'pdf';
+  const file = new File([blob], `${item.name}.${ext}`, { type: TYPES[ext] });
+  await importPdf(file, attached ? undefined : folder, { unmetered: Boolean(attached), as: { id: item.id, name: item.name } });
+  const patch: Partial<DocMeta> = {};
+  if (item.notebook) patch.notebook = true;
+  if (attached) patch.attached = attached;
+  if (item.author && item.kind === 'epub') patch.author = item.author;
+  if (Object.keys(patch).length) await patchMeta(item.id, patch);
+}
+
+async function replaceFile(item: ShareItem, blob: Blob) {
+  await markPdfChanged(item.id); // so sync sends the new file to Drive
+  if (item.kind === 'note') {
+    const { saveNote } = await import('./typedNote');
+    await saveNote(item.id, await blob.text(), { thumb: true });
+    return;
+  }
+  const ext = item.kind === 'epub' ? 'epub' : 'pdf';
+  await putDocFile(item.id, new Blob([blob], { type: TYPES[ext] }));
+  await patchMeta(item.id, { pages: item.pages, size: blob.size });
+}
+
+/** A folder for a followed library, named after whoever shares it. */
+async function folderFor(by: string | undefined) {
+  const name = by ? t('{name}’s library', { name: by }) : t('Shared with me');
+  const log = await getFolderLog();
+  const have = Object.values(log).find((f) => !f.deleted && f.name === name);
+  return (have ?? (await createFolder(name, 'teal'))).id;
+}
+
+/** Starts following a library code: everything in it comes in now, and what's new later. */
+export async function follow(m: Manifest, onProgress?: (p: Progress) => void) {
+  const list = getFollows();
+  let f = list.find((x) => x.code === m.code);
+  if (!f) {
+    f = { code: m.code, by: m.by, since: Date.now(), seen: {} };
+    list.push(f);
+  }
+  f.ended = false;
+  f.folder ??= await folderFor(m.by);
+  const result = await receive(m, { folder: f.folder, follow: f, onProgress });
+  f.checkedAt = Date.now();
+  f.by = m.by ?? f.by;
+  putFollows(list);
+  return result;
+}
+
+export function unfollow(code: string) {
+  putFollows(getFollows().filter((f) => f.code !== code));
+}
+
+let checking: Promise<number> | null = null;
+/** Looks for anything new in the followed libraries; returns how many documents changed. */
+export function checkFollows(): Promise<number> {
+  return (checking ??= (async () => {
+    let n = 0;
+    try {
+      const list = getFollows();
+      for (const f of list) {
+        if (f.ended) continue;
+        try {
+          const m = await fetchShare(f.code);
+          if (m.kind !== 'lib') continue;
+          f.folder ??= await folderFor(m.by);
+          const r = await receive(m, { folder: f.folder, follow: f });
+          n += r.added + r.updated;
+          f.by = m.by ?? f.by;
+          f.checkedAt = Date.now();
+        } catch (err) {
+          if (err instanceof ShareError && err.code === 'not_found') f.ended = true;
+          else if (err instanceof ShareError && err.code === 'offline') break;
+        }
+      }
+      putFollows(list);
+    } finally {
+      checking = null;
+    }
+    return n;
+  })());
+}
+
+// ---- the library, shared -----------------------------------------------------
+interface LibraryState { code: string | null; items: ShareItem[]; updated: number | null; size?: number; skipped?: number }
+
+const libKey = () => `reader.libshare.${currentSpace()}`;
+export function libraryState(): LibraryState | null {
+  try {
+    const raw = localStorage.getItem(libKey());
+    return raw ? (JSON.parse(raw) as LibraryState) : null;
+  } catch {
+    return null;
+  }
+}
+function keepLibrary(state: LibraryState | null) {
+  try {
+    if (state) localStorage.setItem(libKey(), JSON.stringify(state));
+    else localStorage.removeItem(libKey());
+  } catch { /* only lost on this device */ }
+  changed();
+}
+
+/** Asks the server whether the library is shared (another device may have started or stopped it). */
+export async function refreshLibrary() {
+  const s = await call<LibraryState>('library');
+  keepLibrary(s.code ? { ...libraryState(), ...s } : null);
+  return s;
+}
+
+let publishing: Promise<LibraryState> | null = null;
+
+/**
+ * Sends the library as it is now: new and changed files go up, the list is
+ * replaced. Starts sharing when it wasn't. Documents beyond the size limit
+ * (oldest first) are left out.
+ */
+export function publishLibrary(onProgress?: (p: Progress) => void, options: { onlyIfChanged?: boolean } = {}) {
+  return (publishing ??= (async () => {
+    try {
+      const before = new Map((libraryState()?.items ?? []).map((i) => [i.id, i]));
+      const theirs = followedIds();
+      const docs = (await listDocs())
+        .filter((d) => !d.localOnly && !theirs.has(d.id))
+        .sort((a, b) => b.openedAt - a.openedAt);
+      const stamps = await getInkStamps(docs.map((d) => d.id));
+      // What fits: newest first, until the limit.
+      let room = LIBRARY_LIMIT;
+      const chosen: { meta: DocMeta; fp: string; prev?: ShareItem; inkAt: number }[] = [];
+      let skipped = 0;
+      for (const meta of docs) {
+        const fp = await fingerprint(meta);
+        const prev = before.get(meta.id);
+        const size = prev && prev.fp === fp ? prev.size : meta.size;
+        if (size > room) { skipped++; continue; }
+        room -= size + (prev?.inkSize ?? 0);
+        chosen.push({ meta, fp, prev, inkAt: stamps.get(meta.id) ?? 0 });
+      }
+      const same = chosen.length === before.size && chosen.every((c) => c.prev && c.prev.fp === c.fp && (c.prev.inkAt ?? 0) === c.inkAt && c.prev.name === c.meta.name);
+      if (options.onlyIfChanged && same) return libraryState()!;
+      const total = chosen.reduce((n, c) => n + (c.prev?.fp === c.fp ? 0 : c.meta.size), 0) || 1;
+      let sent = 0;
+      const items: ShareItem[] = [];
+      for (const c of chosen) {
+        const { meta, fp, prev, inkAt } = c;
+        let file = prev?.fp === fp ? prev.file : undefined;
+        let size = prev?.size ?? meta.size;
+        if (!file) {
+          const blob = await fileOf(meta);
+          const base = sent;
+          file = await upload('l', meta.id.slice(0, 16), blob, extOf(meta), (n) => onProgress?.({ done: base + n, total }));
+          size = blob.size;
+          sent += blob.size;
+        }
+        const item: ShareItem = { ...describe(meta, file, fp), size };
+        if (inkAt && prev?.ink && (prev.inkAt ?? 0) === inkAt) {
+          Object.assign(item, { ink: prev.ink, inkSize: prev.inkSize, inkAt });
+        } else if (inkAt) {
+          const log = await getInkLog(meta.id);
+          if (inkCount(log)) {
+            const body = new Blob([JSON.stringify(log)]);
+            Object.assign(item, { ink: await upload('l', `${meta.id.slice(0, 16)}-ink`, body, 'json'), inkSize: body.size, inkAt });
+          }
+        }
+        items.push(item);
+      }
+      onProgress?.({ done: total, total });
+      const res = await post<{ code: string; size: number; updated: number }>('library', { by: await myName(), items });
+      const state: LibraryState = { code: res.code, items, updated: res.updated, size: res.size, skipped };
+      keepLibrary(state);
+      return state;
+    } finally {
+      publishing = null;
+    }
+  })());
+}
+
+export async function rotateLibraryCode() {
+  const { code } = await post<{ code: string }>('rotate');
+  const s = libraryState();
+  keepLibrary({ items: [], updated: null, ...s, code });
+  return code;
+}
+
+export async function stopLibrary() {
+  await post('stop');
+  keepLibrary(null);
+}
+
+// ---- keeping it all up to date in the background ------------------------------
+const QUIET = 3 * 60_000; // after the last change
+const GAP = 15 * 60_000; // between two sends
+const CHECK = 30 * 60_000; // between looks at followed libraries
+let timer = 0;
+let lastSent = 0;
+let lastCheck = 0;
+let started = false;
+
+function schedule(delay: number) {
+  clearTimeout(timer);
+  timer = window.setTimeout(() => {
+    if (!libraryState()?.code) return;
+    if (navigator.onLine === false) return schedule(GAP);
+    lastSent = Date.now();
+    void publishLibrary(undefined, { onlyIfChanged: true }).catch((err) => {
+      if (err instanceof ShareError && err.code === 'signed_out') return;
+      schedule(GAP);
+    });
+  }, delay);
+}
+
+/** Starts sending changes to a shared library and looking at followed ones. Safe to call more than once. */
+export function startSharing() {
+  if (started || typeof window === 'undefined') return;
+  started = true;
+  onLocalChange(() => {
+    if (!libraryState()?.code) return;
+    schedule(Math.max(QUIET, lastSent + GAP - Date.now()));
+  });
+  const look = () => {
+    if (document.visibilityState !== 'visible' || Date.now() - lastCheck < CHECK) return;
+    if (!getFollows().some((f) => !f.ended)) return;
+    lastCheck = Date.now();
+    void checkFollows();
+  };
+  window.setTimeout(look, 8000);
+  window.setInterval(look, 5 * 60_000);
+  document.addEventListener('visibilitychange', look);
+  // Anything changed while the app was closed goes out a little after it opens.
+  if (libraryState()?.code) schedule(60_000);
+}
+
+// ---- a code in the address (leafpage.app/?code=…) ------------------------------
+const PENDING = 'reader.pendingCode';
+
+/** Keeps a code from the address for later (signing in first goes through Google and back), and tidies the address. */
+export function stashCodeFromAddress() {
+  const params = new URLSearchParams(location.search);
+  const code = cleanCode(params.get('code') ?? '');
+  if (!params.has('code')) return;
+  if (code) {
+    try { sessionStorage.setItem(PENDING, code); } catch { /* it just won't open by itself */ }
+  }
+  params.delete('code');
+  const rest = params.toString();
+  history.replaceState(history.state, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
+}
+
+/** The code waiting to be opened, once (then it's forgotten). */
+export function takePendingCode() {
+  try {
+    const code = sessionStorage.getItem(PENDING);
+    sessionStorage.removeItem(PENDING);
+    return code ? cleanCode(code) : null;
+  } catch {
+    return null;
+  }
+}

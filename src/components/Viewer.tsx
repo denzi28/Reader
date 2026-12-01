@@ -13,6 +13,7 @@ import { addPage } from '../lib/addPage';
 import { acquirePdf, pageSize, type PageSize, readPageSizes, refreshPdf, releasePdf } from '../lib/pdf';
 import { BookLoader } from './BookLoader';
 import { DownloadDialog } from './DownloadDialog';
+import { ShareDocDialog } from './ShareDialogs';
 import { FindBar } from './FindBar';
 import { type FindMatch, Finder } from '../lib/find';
 import { LinkCard } from './LinkCard';
@@ -26,7 +27,7 @@ import {
 import { downloadPdf, onRemoteInk, onRemotePdf, syncDoc } from '../lib/sync/engine';
 import { useDownloadProgress } from '../lib/sync/useSync';
 import type { DocInk, DocMeta, Stroke, Tool } from '../lib/types';
-import { BackIcon, BookOpenIcon, DownloadIcon, FitIcon, MinusIcon, MoonIcon, MoreVIcon, NotePlusIcon, PanelIcon, PenIcon, PlusIcon, RailIcon, SearchIcon, SunIcon } from './icons';
+import { BackIcon, BookOpenIcon, DownloadIcon, FitIcon, MinusIcon, MoonIcon, MoreVIcon, NotePlusIcon, PanelIcon, PenIcon, PlusIcon, RailIcon, SearchIcon, ShareIcon, SunIcon } from './icons';
 import { DocPanel, PageRail } from './ReaderSide';
 import { SyncBadge, SyncRow } from './SyncControl';
 import { useCompact, usePhone } from '../lib/usePhone';
@@ -965,6 +966,7 @@ export function Viewer({ docId, startPage, dark, onTheme, onClose, onOpen, onBoo
   const [cardCorner, setCardCorner] = useState<Corner>(loadCorner);
   const [noteDialog, setNoteDialog] = useState(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
   const [makingNote, setMakingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
   useEffect(() => {
@@ -1191,9 +1193,14 @@ export function Viewer({ docId, startPage, dark, onTheme, onClose, onOpen, onBoo
           </button>
         )}
         {pdf && meta && (
-          <button className="icon-button" onClick={() => setDownloadOpen(true)} aria-label={t('Download this document')} title={t('Download to this device')}>
-            <DownloadIcon />
-          </button>
+          <>
+            <button className="icon-button" onClick={() => setDownloadOpen(true)} aria-label={t('Download this document')} title={t('Download to this device')}>
+              <DownloadIcon />
+            </button>
+            <button className="icon-button" onClick={() => setShareOpen(true)} aria-label={t('Share with a code')} title={t('Share with a code')}>
+              <ShareIcon />
+            </button>
+          </>
         )}
         <SyncBadge />
         <button
@@ -1226,6 +1233,11 @@ export function Viewer({ docId, startPage, dark, onTheme, onClose, onOpen, onBoo
             {pdf && meta && (
               <button role="menuitem" className="vmenu-item" onClick={() => { setMenuOpen(false); setDownloadOpen(true); }}>
                 <DownloadIcon /><span>{t('Download')}</span>
+              </button>
+            )}
+            {pdf && meta && (
+              <button role="menuitem" className="vmenu-item" onClick={() => { setMenuOpen(false); setShareOpen(true); }}>
+                <ShareIcon /><span>{t('Share with a code')}</span>
               </button>
             )}
             <hr />
@@ -1291,6 +1303,7 @@ export function Viewer({ docId, startPage, dark, onTheme, onClose, onOpen, onBoo
         <FindBar finder={finder} startPage={current} onState={(matches, active) => setFound({ matches, active })} onClose={() => { setFindOpen(false); setFound({ matches: [], active: null }); }} />
       )}
       {downloadOpen && meta && <DownloadDialog doc={meta} onClose={() => setDownloadOpen(false)} />}
+      {shareOpen && meta && <ShareDocDialog doc={meta} onClose={() => setShareOpen(false)} />}
       {noteDialog && meta && (
         <NewNote busy={makingNote} error={noteError} dedicated={{ name: meta.name, page: current + 1 }}
           onCreate={(spec, kind) => void createDedicated(spec, kind)} onClose={() => setNoteDialog(false)} />

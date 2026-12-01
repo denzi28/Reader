@@ -6,6 +6,7 @@ import { DocScreen, type DocView } from './components/DocScreen';
 import { GuestTools } from './components/GuestTools';
 import type { ToolId } from './components/toolList';
 import { Welcome } from './components/Welcome';
+import { stashCodeFromAddress } from './lib/share';
 import { PaywallHost } from './components/Paywall';
 import { openPaywall, PlanLimit } from './lib/plan';
 import { t } from './lib/i18n';
@@ -34,6 +35,7 @@ const AUTH_ERRORS: Record<string, string> = {
 
 /** Reads (and removes) what Google's sign-in left in the address bar. */
 function takeAuthResult(): string | null {
+  stashCodeFromAddress(); // a share code waits until the library is open
   const params = new URLSearchParams(location.search);
   const error = params.get('auth_error');
   if (!error && !params.has('signed_in')) return null;

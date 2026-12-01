@@ -14,7 +14,7 @@ import { useDownloadProgress, useSyncStatus } from '../lib/sync/useSync';
 import type { DocMeta, Folder } from '../lib/types';
 import {
   ArrowIcon, BackIcon, BookOpenIcon, CloudOffIcon, DownloadIcon, GridIcon, ListIcon, MarkIcon, StarIcon, CheckIcon, CloseIcon, CloudIcon, FileIcon, FolderIcon, FolderMoveIcon, FolderPlusIcon, PencilIcon, SearchIcon,
-  MoreVIcon, SortIcon, TrashIcon, UploadIcon,
+  MoreVIcon, ShareIcon, SortIcon, TrashIcon, UploadIcon,
 } from './icons';
 import { AddSheet, BookSheet, MePage, PhoneNav, type PhoneTab, ToolsPage } from './PhoneParts';
 import { TopBar } from './TopBar';
@@ -27,6 +27,8 @@ import { usePhone } from '../lib/usePhone';
 import { Cover } from './Cover';
 import type { NoteKind, NotebookSpec } from '../lib/notebookSpec';
 import { DownloadDialog } from './DownloadDialog';
+import { ReceiveDialog, ShareCenter, ShareDocDialog } from './ShareDialogs';
+import { startSharing, takePendingCode } from '../lib/share';
 import { NewNote } from './NewNote';
 import type { ToolId } from './toolList';
 
@@ -293,6 +295,20 @@ export function Library(props: Props) {
   const [newNote, setNewNote] = useState(false);
   const [intro, setIntro] = useState(false);
   const [downloading, setDownloading] = useState<DocMeta | null>(null);
+  const [sharing, setSharing] = useState<DocMeta | null>(null);
+  // A code to look up (from the address, or typed), and the sharing page.
+  const [receiving, setReceiving] = useState<string | null>(takePendingCode);
+  const [shareCenter, setShareCenter] = useState(false);
+  useEffect(() => {
+    startSharing();
+    const show = (e: Event) => {
+      const what = (e as CustomEvent<string>).detail;
+      if (what === 'receive') setReceiving('');
+      else setShareCenter(true);
+    };
+    window.addEventListener('leafpage:share', show);
+    return () => window.removeEventListener('leafpage:share', show);
+  }, []);
   const [makingNote, setMakingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
   const [tool, setTool] = useState<ToolId | null>(null);
@@ -650,6 +666,14 @@ export function Library(props: Props) {
           onClick={() => setDownloading(d)}
         >
           <DownloadIcon />
+        </button>
+        <button
+          className="book-tool"
+          aria-label={t('Share {name} with a code', { name: d.name })}
+          title={t('Share with a code')}
+          onClick={() => setSharing(d)}
+        >
+          <ShareIcon />
         </button>
         <button
           className="book-tool"
@@ -1045,6 +1069,9 @@ export function Library(props: Props) {
       )}
 
       {downloading && <DownloadDialog doc={downloading} onClose={() => setDownloading(null)} />}
+      {sharing && <ShareDocDialog doc={sharing} onClose={() => setSharing(null)} />}
+      {shareCenter && <ShareCenter onClose={() => setShareCenter(false)} onEnterCode={() => { setShareCenter(false); setReceiving(''); }} />}
+      {receiving !== null && <ReceiveDialog initial={receiving || undefined} onClose={() => { setReceiving(null); void refresh(); }} onOpen={(id) => onOpen(id)} />}
       {intro && <Intro onClose={() => setIntro(false)} />}
       {!intro && <IncomingFiles onImport={onImport} />}
       {!intro && introSeen() && <FastTip onShow={() => { if (phone) setTab('me'); else window.dispatchEvent(new Event('leafpage:account')); }} />}
@@ -1082,6 +1109,7 @@ export function Library(props: Props) {
           onClose={() => setAddOpen(false)}
           onFiles={() => { setAddOpen(false); input.current?.click(); }}
           onNote={() => { setAddOpen(false); setNoteError(null); setNewNote(true); }}
+          onCode={() => { setAddOpen(false); setReceiving(''); }}
           onFolder={current ? undefined : () => { setAddOpen(false); setTab('shelf'); setCreating(true); }}
         />
       )}
@@ -1093,6 +1121,7 @@ export function Library(props: Props) {
           onStar={async () => { const d = menuFor; setMenuFor(null); await patchMeta(d.id, { starred: !d.starred }); void refresh(); }}
           onMove={() => { const d = menuFor; setMenuFor(null); setMoving({ id: d.id, anchor: new DOMRect(window.innerWidth / 2, window.innerHeight, 0, 0) }); }}
           onDownload={() => { const d = menuFor; setMenuFor(null); setDownloading(d); }}
+          onShare={() => { const d = menuFor; setMenuFor(null); setSharing(d); }}
           onRemove={async () => {
             const d = menuFor;
             setMenuFor(null);
