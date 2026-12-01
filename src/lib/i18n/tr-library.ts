@@ -486,7 +486,7 @@ export const trLibrary: Record<string, string> = {
   "Stop sharing": "Paylaşmayı durdur",
   "Stop sharing your library? The code stops working and the copies on our server are deleted. People who followed keep what they already have.": "Kütüphanenin paylaşımı durdurulsun mu? Kod çalışmayı bırakır ve sunucumuzdaki kopyalar silinir. Takip edenlerde şimdiye kadar gelenler kalır.",
   "Stopping…": "Durduruluyor…",
-  "That is more than {n} MB, the most one code can hold.": "Bu, bir kodun alabileceği en fazla boyut olan {n} MB’tan büyük.",
+  "That is more than {n}, the most one code can hold.": "Bu, bir kodun alabileceği en büyük boyuttan ({n}) fazla.",
   "This code no longer works": "Bu kod artık çalışmıyor",
   "Unfollow": "Takibi bırak",
   "Works for 7 days. Whoever enters it gets their own copy.": "7 gün geçerli. Kodu giren kendi kopyasını alır.",
@@ -503,7 +503,7 @@ export const trLibrary: Record<string, string> = {
   "with notes": "notlarıyla",
   "works {n} more days": "{n} gün daha geçerli",
   "{name}’s library": "Paylaşılan: {name}",
-  "{used} of {max} MB": "{used} / {max} MB",
-  "{what} did not fit in {max} MB and are not shared.": "{what} {max} MB sınırına sığmadı ve paylaşılmıyor.",
+  "{used} of {max}": "{used} / {max}",
+  "{what} did not fit in {max} and are not shared.": "{what} {max} sınırına sığmadı ve paylaşılmıyor.",
   "“{name}” is not on this device yet.": "“{name}” henüz bu cihazda değil.",
 };

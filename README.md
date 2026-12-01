@@ -392,7 +392,7 @@ A document (`ShareDocDialog`, from a card's share button, the phone's ⋮ sheet 
 8-character code (`ABCD-2345`, letters and digits that can't be confused), with its ink, book marks and page notes when
 "Send my notes and marks too" is on. It works for 7 days and holds up to 100 MB. A whole library can be shared too
 (Share → Share my library): one code, kept up to date as the owner works (`publishLibrary`, 3 minutes after the last
-change and at most every 15 minutes; only changed files and ink go up again), up to 300 MB (newest documents first;
+change and at most every 15 minutes; only changed files and ink go up again), up to 1 GB (newest documents first;
 documents kept only on the device and documents from followed libraries are left out).
 
 Whoever enters a code (the + sheet, Share → Enter a code, or a link `leafpage.app/?code=…`, which survives signing in)
@@ -407,4 +407,5 @@ client-upload tokens and keeps each code's manifest at `s/<CODE>.json`; files go
 (`d/…` for document codes, deleted by Blob after 7 days with `ttlDays`; `l/…` for libraries, removed when no longer
 listed, when the code changes or when sharing stops). The owner of a library is `o/<HMAC of the Google id>.json`. The store
 is `leafpage-shares` (fra1), connected to the Vercel project, which sets `BLOB_READ_WRITE_TOKEN`. On the Hobby plan Blob
-allows about 1 GB and 2,000 writes a month: enough to start, a Pro plan once many people share.
+allows about 1 GB in all and 2,000 writes a month: one full library would fill it, so a paid plan is needed
+once people share in earnest.

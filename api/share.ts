@@ -34,7 +34,7 @@ const MB = 1024 * 1024;
 /** What one document code may hold. */
 export const DOC_LIMIT = 100 * MB;
 /** What one shared library may hold. */
-export const LIBRARY_LIMIT = 300 * MB;
+export const LIBRARY_LIMIT = 1024 * MB;
 const DOC_DAYS = 7;
 const DAY = 24 * 3600 * 1000;
 const MAX_ITEMS = 2000;

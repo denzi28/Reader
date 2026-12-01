@@ -14,8 +14,11 @@ import type { DocMeta, InkLog } from './types';
 
 const API = '/api/auth/share';
 const MB = 1024 * 1024;
+/** 512 KB, 3.4 MB, 120 MB, 1 GB. */
+export const sizeText = (bytes: number) =>
+  bytes >= 1024 * MB ? `${+(bytes / (1024 * MB)).toFixed(1)} GB` : bytes < MB ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / MB).toFixed(bytes < 10 * MB ? 1 : 0)} MB`;
 export const DOC_LIMIT = 100 * MB;
-export const LIBRARY_LIMIT = 300 * MB;
+export const LIBRARY_LIMIT = 1024 * MB;
 
 export interface ShareItem {
   id: string;
@@ -63,7 +66,7 @@ function explain(code: string, limit?: number) {
   switch (code) {
     case 'signed_out': return t('Sign in with Google to share.');
     case 'not_found': return t('No share has this code. Check it again; a document code also stops working after 7 days.');
-    case 'too_big': return t('That is more than {n} MB, the most one code can hold.', { n: Math.round((limit ?? DOC_LIMIT) / MB) });
+    case 'too_big': return t('That is more than {n}, the most one code can hold.', { n: sizeText(limit ?? DOC_LIMIT) });
     case 'not_sharing': return t('Your library is not being shared.');
     case 'offline': return t('You are offline. Try again when you are connected.');
     default: return t('Sharing is not available right now. Try again in a little while.');

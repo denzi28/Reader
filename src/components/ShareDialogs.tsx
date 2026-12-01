@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { count, t } from '../lib/i18n';
 import {
   checkFollows, cleanCode, fetchShare, follow, getFollows, libraryState, onShareChange, publishLibrary, receive, refreshLibrary,
-  rotateLibraryCode, shareDocs, showCode, stopLibrary, unfollow, withPageNotes, LIBRARY_LIMIT,
+  rotateLibraryCode, shareDocs, showCode, sizeText, stopLibrary, unfollow, withPageNotes, LIBRARY_LIMIT,
   type Follow, type Manifest, type Progress,
 } from '../lib/share';
 import { useSyncStatus } from '../lib/sync/useSync';
@@ -12,8 +12,7 @@ import { BookLoader } from './BookLoader';
 import { CheckIcon, CloseIcon, CodeIcon, CopyIcon, ShareIcon, SyncIcon } from './icons';
 import { GoogleButton } from './SyncControl';
 
-const MB = 1024 * 1024;
-const size = (bytes: number) => (bytes < MB ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / MB).toFixed(bytes < 10 * MB ? 1 : 0)} MB`);
+const size = sizeText;
 const percent = (p: Progress | null) => (p && p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0);
 const message = (err: unknown) => (err instanceof Error ? err.message : t('Something went wrong. Try again.'));
 
@@ -350,11 +349,11 @@ export function ShareCenter({ onClose, onEnterCode }: { onClose: () => void; onE
                       code={lib.code}
                       note={[
                         count(lib.items.filter((i) => !i.attached).length, 'document', 'documents'),
-                        lib.size !== undefined ? t('{used} of {max} MB', { used: Math.ceil(lib.size / MB), max: LIBRARY_LIMIT / MB }) : '',
+                        lib.size !== undefined ? t('{used} of {max}', { used: size(lib.size), max: size(LIBRARY_LIMIT) }) : '',
                         lib.updated ? t('sent {when}', { when: ago(lib.updated) }) : '',
                       ].filter(Boolean).join(' · ')}
                     />
-                    {Boolean(lib.skipped) && <p className="share-warn">{t('{what} did not fit in {max} MB and are not shared.', { what: count(lib.skipped!, 'document', 'documents'), max: LIBRARY_LIMIT / MB })}</p>}
+                    {Boolean(lib.skipped) && <p className="share-warn">{t('{what} did not fit in {max} and are not shared.', { what: count(lib.skipped!, 'document', 'documents'), max: size(LIBRARY_LIMIT) })}</p>}
                     <div className="share-links">
                       <button onClick={() => void run(t('Sending your library…'), () => publishLibrary(setProgress))}><SyncIcon />{t('Send now')}</button>
                       <button onClick={() => {
