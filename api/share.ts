@@ -2,11 +2,15 @@
 // marks and page notes) to someone else as a short code, or keep their whole
 // library shared under one code that friends follow.
 //
-// The files go up from the browser straight into Vercel Blob (client uploads,
-// so they skip the function's body limit); this function only hands out upload
-// tokens and keeps the small list of what a code holds (its manifest).
+// The files go up from the browser straight into the store (so they skip the
+// function's body limit); this function hands out upload addresses and keeps the
+// small list of what a code holds (its manifest). The store is Cloudflare R2 when
+// SHARE_STORE=r2 (and its R2_* settings are there), Vercel Blob otherwise; with R2,
+// what is still in Vercel Blob from before stays readable and moves over as the
+// owner's devices send again.
 //
-//   POST /api/auth/share/upload   ← @vercel/blob/client upload() asks here for a token
+//   POST /api/auth/share/upload-url → R2: a signed address to PUT one file to; Blob: { mode: 'blob' }
+//   POST /api/auth/share/upload   ← @vercel/blob/client upload() asks here for a token (Blob only)
 //   POST /api/auth/share/copy     → { url, size }   copies a file from the caller's Google Drive (their
 //                                   access token in X-Drive-Token), so the phone needn't send it again
 //   POST /api/auth/share/text     → { urls }         small files (ink, notes) sent together in one go
@@ -17,8 +21,9 @@
 //   POST /api/auth/share/rotate   → a new code for the library; the old one stops working
 //   POST /api/auth/share/stop     → stops sharing the library; its files are removed
 //   GET  /api/auth/share/cleanup  ← the daily cron: removes library files no list mentions
+//   GET  /api/auth/share/r2check  → tries every R2 step once (sets the bucket's CORS and clean-up rules)
 //
-// Blob layout: d/… document-code files (deleted by Blob itself after 7 days),
+// Layout: d/… document-code files (deleted by the store itself after 7-8 days),
 // l/… library files, s/<CODE>.json manifests, o/<owner>.json the owner's
 // library code (owner = an HMAC of the Google id, never the id itself).
 // The session cookie is read the same way as in auth.ts (keep the two in step).
@@ -26,12 +31,20 @@
 
 import { del, get, head, list, put } from '@vercel/blob';
 import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
+import { AwsV4Signer } from 'aws4fetch';
 
 declare const process: { env: Record<string, string | undefined> };
 
 const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET ?? '';
 const SESSION_SECRET = process.env.SESSION_SECRET ?? '';
 const BLOB_TOKEN = process.env.BLOB_READ_WRITE_TOKEN ?? '';
+const R2 = {
+  account: process.env.R2_ACCOUNT_ID ?? '',
+  bucket: process.env.R2_BUCKET ?? '',
+  key: process.env.R2_ACCESS_KEY_ID ?? '',
+  secret: process.env.R2_SECRET_ACCESS_KEY ?? '',
+};
+const r2Ready = () => Boolean(R2.account && R2.bucket && R2.key && R2.secret);
 const SESSION = 'tr_session';
 
 const MB = 1024 * 1024;
@@ -95,6 +108,11 @@ export interface Store {
   /** Stores a file under a new name next to `pathname`; returns its address. */
   putFile(pathname: string, body: ReadableStream<Uint8Array> | string, contentType: string, options: { ttlDays?: number; big?: boolean }): Promise<string>;
   uploadToken(request: Request, body: HandleUploadBody, check: (pathname: string, payload: string | null) => Promise<UploadRules>): Promise<unknown>;
+  /** R2: a signed address the browser can PUT one new file to, and the file's reference. */
+  uploadUrl?(pathname: string): Promise<{ ref: string; url: string }>;
+  /** An address a browser can fetch a stored file from (R2 files: signed, for a while). */
+  downloadUrl(ref: string): Promise<string>;
+  readonly kind: 'blob' | 'r2';
 }
 interface UploadRules {
   addRandomSuffix: boolean;
@@ -105,6 +123,10 @@ interface UploadRules {
 }
 
 const blobStore: Store = {
+  kind: 'blob',
+  async downloadUrl(ref) {
+    return ref;
+  },
   async read(pathname, cached) {
     try {
       const res = await get(pathname, { access: 'public', useCache: Boolean(cached), token: BLOB_TOKEN });
@@ -175,10 +197,146 @@ const blobStore: Store = {
   },
 };
 
-let store: Store = blobStore;
+// ---- Cloudflare R2 (S3-compatible), with files from Vercel Blob still readable ----
+const R2_REF = /^r2:((?:d|l|s|o|t)\/[A-Za-z0-9._-]{1,160})$/;
+const isR2 = (ref: string) => ref.startsWith('r2:');
+const r2Url = (key: string, query = '') => `https://${R2.account}.r2.cloudflarestorage.com/${R2.bucket}/${key}${query}`;
+
+async function r2Sign(method: string, url: string, headers: Record<string, string> = {}, signQuery = false) {
+  return new AwsV4Signer({
+    method,
+    url,
+    headers: { ...headers, ...(signQuery ? {} : { 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD' }) },
+    accessKeyId: R2.key,
+    secretAccessKey: R2.secret,
+    service: 's3',
+    region: 'auto',
+    signQuery,
+  }).sign();
+}
+
+/** One signed request to R2. A body that streams is sent as it comes. */
+async function r2(method: string, key: string, init: { query?: string; body?: BodyInit | ReadableStream<Uint8Array> | null; headers?: Record<string, string> } = {}) {
+  const signed = await r2Sign(method, r2Url(key, init.query ?? ''), init.headers ?? {});
+  const stream = typeof ReadableStream !== 'undefined' && init.body instanceof ReadableStream;
+  return fetch(signed.url, {
+    method,
+    headers: signed.headers,
+    body: init.body as BodyInit | null | undefined,
+    ...(stream ? { duplex: 'half' } : {}),
+  } as RequestInit);
+}
+
+const randomTail = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
+/** "l/abc.pdf" → "l/abc-k3x9fq.pdf": every file gets a new name, so it never changes. */
+const freshKey = (pathname: string) => {
+  const dot = pathname.lastIndexOf('.');
+  return `${pathname.slice(0, dot)}-${randomTail()}${pathname.slice(dot)}`;
+};
+
+async function md5Base64(text: string) {
+  const name = 'node:crypto';
+  const { createHash } = (await import(/* @vite-ignore */ name)) as { createHash: (a: string) => { update: (t: string) => { digest: (e: string) => string } } };
+  return createHash('md5').update(text).digest('base64');
+}
+
+/** Lets the browser send and fetch files directly (CORS), and has R2 delete document-code files after 8 days. */
+async function r2Setup() {
+  const cors = '<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration><CORSRule><AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedMethod>HEAD</AllowedMethod><AllowedHeader>*</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>86400</MaxAgeSeconds></CORSRule></CORSConfiguration>';
+  const life = `<?xml version="1.0" encoding="UTF-8"?><LifecycleConfiguration><Rule><ID>document-codes</ID><Filter><Prefix>d/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>${DOC_DAYS + 1}</Days></Expiration></Rule><Rule><ID>unfinished-uploads</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>2</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>`;
+  const out: Record<string, string> = {};
+  for (const [name, xml] of [['cors', cors], ['lifecycle', life]] as const) {
+    const res = await r2('PUT', '', { query: `?${name}`, body: xml, headers: { 'content-type': 'application/xml', 'content-md5': await md5Base64(xml) } });
+    out[name] = res.ok ? 'ok' : `${res.status} ${(await res.text()).slice(0, 300)}`;
+  }
+  return out;
+}
+let setupDone: Promise<unknown> | null = null;
+
+const r2Store: Store = {
+  kind: 'r2',
+  async read(pathname, cached) {
+    const res = await r2('GET', pathname);
+    if (res.ok) return res.json().catch(() => null);
+    await res.body?.cancel().catch(() => undefined);
+    // Lists and owners kept in Vercel Blob before the move are still found there.
+    return BLOB_TOKEN && /^(s|o)\//.test(pathname) ? blobStore.read(pathname, cached) : null;
+  },
+  async write(pathname, body) {
+    const res = await r2('PUT', pathname, { body: JSON.stringify(body), headers: { 'content-type': 'application/json' } });
+    if (!res.ok) throw new Error(`r2 write ${res.status}`);
+  },
+  async exists(pathname) {
+    const res = await r2('HEAD', pathname);
+    if (res.ok) return true;
+    return BLOB_TOKEN ? blobStore.exists(pathname) : false;
+  },
+  async size(ref) {
+    if (!isR2(ref)) return BLOB_TOKEN ? blobStore.size(ref) : null;
+    const res = await r2('HEAD', ref.slice(3));
+    return res.ok ? Number(res.headers.get('content-length')) || 0 : null;
+  },
+  async remove(list) {
+    const here = list.filter((x) => isR2(x) || !x.startsWith('https:')).map((x) => (isR2(x) ? x.slice(3) : x));
+    const there = list.filter((x) => !isR2(x));
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(8, here.length) }, async () => {
+      while (next < here.length) await r2('DELETE', here[next++]).then((r) => r.body?.cancel()).catch(() => undefined);
+    }));
+    if (BLOB_TOKEN && there.length) await blobStore.remove(there);
+  },
+  async listAll(prefix) {
+    const out: { url: string; pathname: string; uploadedAt: number }[] = [];
+    let token = '';
+    do {
+      const res = await r2('GET', '', { query: `?list-type=2&max-keys=1000&prefix=${encodeURIComponent(prefix)}${token ? `&continuation-token=${encodeURIComponent(token)}` : ''}` });
+      if (!res.ok) throw new Error(`r2 list ${res.status}`);
+      const xml = await res.text();
+      for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+        const key = /<Key>([^<]+)<\/Key>/.exec(m[1])?.[1].replace(/&amp;/g, '&') ?? '';
+        const when = Date.parse(/<LastModified>([^<]+)<\/LastModified>/.exec(m[1])?.[1] ?? '') || 0;
+        if (key) out.push({ url: `r2:${key}`, pathname: key, uploadedAt: when });
+      }
+      token = /<IsTruncated>true<\/IsTruncated>/.test(xml) ? /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(xml)?.[1] ?? '' : '';
+    } while (token);
+    // What is still in Vercel Blob is found (and cleaned up) too.
+    if (BLOB_TOKEN) out.push(...(await blobStore.listAll(prefix).catch(() => [])));
+    return out;
+  },
+  async putFile(pathname, body, contentType, { big }) {
+    const key = freshKey(pathname);
+    let payload: BodyInit | ReadableStream<Uint8Array> = body;
+    const headers: Record<string, string> = { 'content-type': contentType };
+    if (typeof body !== 'string' && !big) payload = await new Response(body).arrayBuffer(); // small: send in one piece
+    else if (typeof body !== 'string') headers['content-length'] = String(bigLength.get(body) ?? '');
+    if (headers['content-length'] === '') delete headers['content-length'];
+    const res = await r2('PUT', key, { body: payload, headers });
+    if (!res.ok) throw new Error(`r2 put ${res.status} ${(await res.text()).slice(0, 200)}`);
+    return `r2:${key}`;
+  },
+  uploadToken() {
+    throw new Error('not with r2');
+  },
+  async uploadUrl(pathname) {
+    setupDone ??= r2Setup().catch((err) => { setupDone = null; console.error('share/r2: setup failed', err); });
+    const key = freshKey(pathname);
+    const signed = await r2Sign('PUT', r2Url(key, '?X-Amz-Expires=3600'), {}, true);
+    return { ref: `r2:${key}`, url: signed.url.toString() };
+  },
+  async downloadUrl(ref) {
+    if (!isR2(ref)) return ref;
+    const signed = await r2Sign('GET', r2Url(ref.slice(3), '?X-Amz-Expires=43200'), {}, true);
+    return signed.url.toString();
+  },
+};
+/** The length of a big stream being copied, so R2 can take it as it comes. */
+const bigLength = new WeakMap<object, number>();
+
+let store: Store = process.env.SHARE_STORE === 'r2' && r2Ready() ? r2Store : blobStore;
 /** For trying this out locally with a store kept in memory. */
 export function useStore(s: Store) {
   store = s;
+  testing = true;
 }
 
 // ---- helpers (the session is read exactly as auth.ts seals it) -------------
@@ -278,11 +436,12 @@ async function freshCode() {
 }
 
 /**
- * Only addresses in Vercel Blob, under the right folder. Whether a file is really
+ * Only files in the store (an R2 reference, or an address in Vercel Blob), under the right folder. Whether a file is really
  * in this store is then proved by a receipt from this server or by asking the store.
  */
 function fileOk(url: unknown, prefix: 'd' | 'l'): url is string {
   if (typeof url !== 'string' || url.length > 400) return false;
+  if (isR2(url)) return R2_REF.test(url) && url.startsWith(`r2:${prefix}/`);
   try {
     const u = new URL(url);
     return u.protocol === 'https:' && u.hostname.endsWith('.public.blob.vercel-storage.com') && u.pathname.startsWith(`/${prefix}/`);
@@ -429,6 +588,19 @@ async function upload(request: Request) {
   }
 }
 
+/** R2: a signed address to send one file to, straight from the browser. Its size is checked when it is listed. */
+async function uploadUrl(request: Request) {
+  const uid = await signedIn(request);
+  if (!uid) return json({ error: 'signed_out' }, 401);
+  if (!store.uploadUrl) return json({ mode: 'blob' });
+  const b = (await request.json().catch(() => ({}))) as { prefix?: string; name?: string; ext?: string; size?: number };
+  const prefix = b.prefix === 'd' || b.prefix === 'l' ? b.prefix : null;
+  if (!prefix || !NAME.test(b.name ?? '') || !TYPES[b.ext ?? '']) return json({ error: 'bad_request' }, 400);
+  const limit = prefix === 'd' ? DOC_LIMIT : LIBRARY_LIMIT;
+  if ((Number(b.size) || 0) > limit) return json({ error: 'too_big', limit }, 413);
+  return json({ mode: 'r2', ...(await store.uploadUrl(`${prefix}/${b.name}.${b.ext}`)) });
+}
+
 const TYPES: Record<string, string> = { pdf: 'application/pdf', epub: 'application/epub+zip', md: 'text/markdown', json: 'application/json' };
 const NAME = /^[A-Za-z0-9_-]{1,60}$/;
 
@@ -453,6 +625,7 @@ async function copy(request: Request) {
     await res.body.cancel().catch(() => undefined);
     return json({ error: 'too_big', limit }, 413);
   }
+  if (size) bigLength.set(res.body, size);
   const url = await store.putFile(`${prefix}/${b.name}.${b.ext}`, res.body, TYPES[b.ext!], {
     ttlDays: prefix === 'd' ? DOC_DAYS + 1 : undefined,
     big: size > 30 * MB,
@@ -513,7 +686,13 @@ async function getShare(request: Request) {
   if (!code) return json({ error: 'not_found' }, 404);
   const m = await readManifest(code, true);
   if (!m) return json({ error: 'not_found' }, 404);
-  return json({ code, ...m });
+  // Files in R2 are fetched through signed addresses that work for a while.
+  const items = await Promise.all(m.items.map(async (i) => ({
+    ...i,
+    file: await store.downloadUrl(i.file),
+    ...(i.ink ? { ink: await store.downloadUrl(i.ink) } : {}),
+  })));
+  return json({ code, ...m, items });
 }
 
 async function myLibrary(request: Request) {
@@ -521,7 +700,7 @@ async function myLibrary(request: Request) {
   if (!uid) return json({ error: 'signed_out' }, 401);
   const code = await libraryCode(await ownerKey(uid));
   const m = code ? await readManifest(code) : null;
-  return json({ code: m ? code : null, items: m?.items ?? [], updated: m?.updated ?? null, limit: LIBRARY_LIMIT });
+  return json({ code: m ? code : null, items: m?.items ?? [], updated: m?.updated ?? null, limit: LIBRARY_LIMIT, store: store.kind });
 }
 
 async function publishLibrary(request: Request) {
@@ -560,7 +739,7 @@ async function publishLibrary(request: Request) {
   // Files the library no longer lists are removed.
   const listed = new Set(filesOf(m));
   await store.remove(filesOf(before).filter((u) => !listed.has(u)));
-  return json({ code, size: total, limit: LIBRARY_LIMIT, updated: now });
+  return json({ code, size: total, limit: LIBRARY_LIMIT, updated: now, store: store.kind });
 }
 
 async function rotate(request: Request) {
@@ -599,19 +778,61 @@ async function cleanup(request: Request) {
     return json({ error: 'forbidden' }, 403);
   }
   const listed = new Set<string>();
+  const expired: string[] = [];
   for (const m of await store.listAll('s/')) {
-    const code = cleanCode(m.pathname.slice(2, -5));
-    const manifest = code ? await readManifest(code) : null;
-    for (const u of filesOf(manifest)) listed.add(u);
+    const raw = (await store.read(m.pathname)) as Manifest | null;
+    if (raw?.expires && raw.expires < Date.now()) expired.push(m.url.startsWith('https:') ? m.url : m.pathname);
+    else for (const u of filesOf(raw)) listed.add(u);
   }
+  await store.remove(expired);
   const old = Date.now() - 6 * 3600_000;
   const orphans = (await store.listAll('l/')).filter((b) => b.uploadedAt < old && !listed.has(b.url)).map((b) => b.url);
   await store.remove(orphans);
-  return json({ removed: orphans.length });
+  return json({ removed: orphans.length, expired: expired.length });
+}
+
+/**
+ * Tries each thing sharing does with R2, once, and says how each went (no secrets
+ * in the answer). It also sets the bucket's CORS and clean-up rules.
+ */
+async function r2check() {
+  if (!r2Ready()) return json({ ready: false, missing: Object.entries(R2).filter(([, v]) => !v).map(([k]) => k), using: store.kind });
+  const steps: Record<string, unknown> = { using: store.kind };
+  const step = async (name: string, fn: () => Promise<unknown>) => {
+    try {
+      steps[name] = (await fn()) ?? 'ok';
+    } catch (err) {
+      steps[name] = `FAILED: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  };
+  await step('setup', r2Setup);
+  await step('write', () => r2Store.write('t/check.json', { at: Date.now() }));
+  await step('read', async () => ((await r2Store.read('t/check.json')) ? 'ok' : 'FAILED: nothing read'));
+  let ref = '';
+  await step('putFile', async () => { ref = await r2Store.putFile('t/file.md', 'hello', 'text/markdown', {}); return ref; });
+  await step('size', async () => ((await r2Store.size(ref)) === 5 ? 'ok' : 'FAILED: wrong size'));
+  await step('signedGet', async () => {
+    const res = await fetch(await r2Store.downloadUrl(ref));
+    return res.ok && (await res.text()) === 'hello' ? 'ok' : `FAILED: ${res.status}`;
+  });
+  await step('signedPut', async () => {
+    const { ref: up, url } = await r2Store.uploadUrl!('t/up.json');
+    const res = await fetch(url, { method: 'PUT', body: '{"a":1}', headers: { 'content-type': 'application/json' } });
+    if (!res.ok) return `FAILED: ${res.status} ${(await res.text()).slice(0, 200)}`;
+    return (await r2Store.size(up)) === 7 ? 'ok' : 'FAILED: not stored';
+  });
+  await step('list', async () => `${(await r2Store.listAll('t/')).filter((b) => b.url.startsWith('r2:')).length} files`);
+  await step('remove', async () => {
+    const all = (await r2Store.listAll('t/')).filter((b) => b.url.startsWith('r2:')).map((b) => b.url);
+    await r2Store.remove(all);
+    return (await r2Store.listAll('t/')).filter((b) => b.url.startsWith('r2:')).length === 0 ? 'ok' : 'FAILED: still there';
+  });
+  return json(steps);
 }
 
 const action = (request: Request) => new URL(request.url).searchParams.get('action');
-const ready = () => Boolean(BLOB_TOKEN && CLIENT_SECRET) || store !== blobStore;
+const ready = () => Boolean(CLIENT_SECRET && (BLOB_TOKEN || store.kind === 'r2')) || testing;
+let testing = false;
 
 export async function GET(request: Request): Promise<Response> {
   if (!ready()) return json({ error: 'not_configured' }, 501);
@@ -619,6 +840,7 @@ export async function GET(request: Request): Promise<Response> {
   if (a === 'get') return getShare(request);
   if (a === 'library') return myLibrary(request);
   if (a === 'cleanup') return cleanup(request);
+  if (a === 'r2check') return r2check();
   return json({ error: 'not_found' }, 404);
 }
 
@@ -627,6 +849,7 @@ export async function POST(request: Request): Promise<Response> {
   if (!sameOrigin(request)) return json({ error: 'forbidden' }, 403);
   const a = action(request);
   try {
+    if (a === 'upload-url') return await uploadUrl(request);
     if (a === 'upload') return await upload(request);
     if (a === 'copy') return await copy(request);
     if (a === 'text') return await texts(request);

@@ -26,6 +26,7 @@
     "@tiptap/starter-kit": "^3.32.0",
     "@tiptap/suggestion": "^3.32.0",
     "@vercel/blob": "^2.9.0",
+    "aws4fetch": "^1.0.20",
     "cfb": "^1.2.2",
     "fflate": "^0.8.3",
     "idb-keyval": "^6.3.0",

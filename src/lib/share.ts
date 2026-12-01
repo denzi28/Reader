@@ -96,11 +96,31 @@ const post = <T>(path: string, body?: unknown) => call<T>(path, { method: 'POST'
 const TYPES: Record<string, string> = { pdf: 'application/pdf', epub: 'application/epub+zip', md: 'text/markdown', json: 'application/json' };
 
 /** Sends one file straight to the share store; returns where it is. */
+/** Sends a file to a signed address, reporting how much has gone. */
+function putTo(url: string, blob: Blob, type: string, onBytes?: (n: number) => void) {
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url);
+    xhr.setRequestHeader('Content-Type', type);
+    if (onBytes) xhr.upload.onprogress = (e) => onBytes(e.loaded);
+    xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new ShareError('unavailable', explain(`store_${xhr.status}`))));
+    xhr.onerror = () => reject(navigator.onLine === false ? new ShareError('offline', explain('offline')) : new ShareError('unavailable', explain('store_network')));
+    xhr.send(blob);
+  });
+}
+
 async function upload(prefix: 'd' | 'l', name: string, data: Blob, ext: keyof typeof TYPES, onBytes?: (n: number) => void) {
-  const { upload: put } = await import('@vercel/blob/client');
   const blob = data.type === TYPES[ext] ? data : new Blob([data], { type: TYPES[ext] });
+  const clean = name.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'file';
+  // The server says where files go: a signed address in R2, or Vercel Blob.
+  const where = await post<{ mode: 'r2' | 'blob'; ref?: string; url?: string }>('upload-url', { prefix, name: clean, ext, size: blob.size });
+  if (where.mode === 'r2' && where.url && where.ref) {
+    await putTo(where.url, blob, TYPES[ext], onBytes);
+    return where.ref;
+  }
+  const { upload: put } = await import('@vercel/blob/client');
   try {
-    const out = await put(`${prefix}/${name.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'file'}.${ext}`, blob, {
+    const out = await put(`${prefix}/${clean}.${ext}`, blob, {
       access: 'public',
       handleUploadUrl: `${API}/upload`,
       clientPayload: prefix,
@@ -553,7 +573,15 @@ export function checkFollows(): Promise<number> {
 }
 
 // ---- the library, shared -----------------------------------------------------
-interface LibraryState { code: string | null; items: ShareItem[]; updated: number | null; size?: number; skipped?: number }
+interface LibraryState {
+  code: string | null;
+  items: ShareItem[];
+  updated: number | null;
+  size?: number;
+  skipped?: number;
+  /** Where the server keeps files now; files still in the old store are sent again. */
+  store?: 'blob' | 'r2';
+}
 
 const libKey = () => `reader.libshare.${currentSpace()}`;
 export function libraryState(): LibraryState | null {
@@ -613,7 +641,9 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
         const now = await refreshLibrary();
         if (!now.code) return { code: null, items: [], updated: null };
       }
-      const before = new Map((libraryState()?.items ?? []).map((i) => [i.id, i]));
+      // Once files go to R2, what is still in Vercel Blob is sent again (moved over).
+      const moved = libraryState()?.store === 'r2';
+      const before = new Map((libraryState()?.items ?? []).filter((i) => !moved || (i.file.startsWith('r2:') && (!i.ink || i.ink.startsWith('r2:')))).map((i) => [i.id, i]));
       const theirs = followedIds();
       const docs = (await listDocs())
         .filter((d) => !d.localOnly && !theirs.has(d.id))
@@ -645,9 +675,9 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
         if (gen !== generation) throw new ShareError('stopped', '');
         sends++;
         const list = chosen.flatMap((c) => items.get(c.meta.id) ?? []);
-        const res = await post<{ code: string; size: number; updated: number }>('library', { by, items: list });
+        const res = await post<{ code: string; size: number; updated: number; store?: 'blob' | 'r2' }>('library', { by, items: list });
         if (gen !== generation) return; // stopped meanwhile
-        state = { code: res.code, items: list, updated: res.updated, size: res.size, skipped };
+        state = { code: res.code, items: list, updated: res.updated, size: res.size, skipped, store: res.store };
         keepLibrary(state);
       };
       const work = chosen.filter((c) => !fresh(c));

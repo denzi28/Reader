@@ -412,6 +412,12 @@ already in the person's Google Drive is copied by the server straight from there
 access token), so the phone neither downloads nor uploads it; only files not in Drive yet (or changed here since) go up
 from the device.
 
+Where files are kept: Cloudflare R2 when `SHARE_STORE=r2` and `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`,
+`R2_SECRET_ACCESS_KEY` are set (bucket `leafpgae-shares`; the browser sends to and fetches from short-lived signed
+addresses, so the bucket stays private; `/share/r2check` tries every step once and sets the bucket's CORS and its rule
+deleting `d/` after 8 days). Otherwise Vercel Blob. With R2 on, lists and owners still in Vercel Blob are read from there,
+and an owner's device sends files still in Blob again, so libraries move over by themselves under the same code.
+
 Server: `api/share.ts` (rewritten from `/api/auth/share/:action`, so the session cookie reaches it) hands out Vercel Blob
 client-upload tokens and keeps each code's manifest at `s/<CODE>.json`; files go from the browser straight to the store
 (`d/…` for document codes, deleted by Blob after 7 days with `ttlDays`; `l/…` for libraries, removed when no longer
