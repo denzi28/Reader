@@ -7,6 +7,9 @@
 // tokens and keeps the small list of what a code holds (its manifest).
 //
 //   POST /api/auth/share/upload   ← @vercel/blob/client upload() asks here for a token
+//   POST /api/auth/share/copy     → { url, size }   copies a file from the caller's Google Drive (their
+//                                   access token in X-Drive-Token), so the phone needn't send it again
+//   POST /api/auth/share/text     → { urls }         small files (ink, notes) sent together in one go
 //   POST /api/auth/share/doc      → { code, expires }   a code for a few documents, gone after 7 days
 //   GET  /api/auth/share/get?code → the manifest behind a code
 //   GET  /api/auth/share/library  → { code, items } of the caller's shared library (code null when off)
@@ -83,6 +86,8 @@ export interface Store {
   /** Real size of an uploaded file, or null when it isn't there. */
   size(url: string): Promise<number | null>;
   remove(urlsOrPathnames: string[]): Promise<void>;
+  /** Stores a file under a new name next to `pathname`; returns its address. */
+  putFile(pathname: string, body: ReadableStream<Uint8Array> | string, contentType: string, options: { ttlDays?: number; big?: boolean }): Promise<string>;
   uploadToken(request: Request, body: HandleUploadBody, check: (pathname: string, payload: string | null) => Promise<UploadRules>): Promise<unknown>;
 }
 interface UploadRules {
@@ -131,6 +136,18 @@ const blobStore: Store = {
   },
   async remove(list) {
     if (list.length) await del(list, { token: BLOB_TOKEN }).catch(() => undefined);
+  },
+  async putFile(pathname, body, contentType, { ttlDays, big }) {
+    const out = await put(pathname, body, {
+      access: 'public',
+      addRandomSuffix: true,
+      contentType,
+      cacheControlMaxAge: 365 * 24 * 3600,
+      multipart: Boolean(big),
+      token: BLOB_TOKEN,
+      ...(ttlDays ? { ttlDays } : {}),
+    });
+    return out.url;
   },
   uploadToken(request, body, check) {
     return handleUpload({
@@ -375,6 +392,57 @@ async function upload(request: Request) {
   }
 }
 
+const TYPES: Record<string, string> = { pdf: 'application/pdf', epub: 'application/epub+zip', md: 'text/markdown', json: 'application/json' };
+const NAME = /^[A-Za-z0-9_-]{1,60}$/;
+
+/** Copies one file from the caller's Google Drive (Leafpage's own folder there) into the store. */
+async function copy(request: Request) {
+  const uid = await signedIn(request);
+  if (!uid) return json({ error: 'signed_out' }, 401);
+  const token = request.headers.get('x-drive-token') ?? '';
+  const b = (await request.json().catch(() => ({}))) as { prefix?: string; drive?: string; name?: string; ext?: string };
+  const prefix = b.prefix === 'd' || b.prefix === 'l' ? b.prefix : null;
+  if (!prefix || !token || token.length > 4096 || !/^[A-Za-z0-9_-]{10,200}$/.test(b.drive ?? '') || !NAME.test(b.name ?? '') || !TYPES[b.ext ?? '']) {
+    return json({ error: 'bad_request' }, 400);
+  }
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${b.drive}?alt=media`, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok || !res.body) return json({ error: 'drive', status: res.status }, 502);
+  const size = Number(res.headers.get('content-length')) || 0;
+  const limit = prefix === 'd' ? DOC_LIMIT : LIBRARY_LIMIT;
+  if (size > limit) {
+    await res.body.cancel().catch(() => undefined);
+    return json({ error: 'too_big', limit }, 413);
+  }
+  const url = await store.putFile(`${prefix}/${b.name}.${b.ext}`, res.body, TYPES[b.ext!], {
+    ttlDays: prefix === 'd' ? DOC_DAYS + 1 : undefined,
+    big: size > 30 * MB,
+  });
+  return json({ url, size });
+}
+
+/** Small files (ink, typed notes) in one request instead of two each. */
+async function texts(request: Request) {
+  const uid = await signedIn(request);
+  if (!uid) return json({ error: 'signed_out' }, 401);
+  const b = (await request.json().catch(() => ({}))) as { prefix?: string; files?: { name?: string; ext?: string; text?: string }[] };
+  const prefix = b.prefix === 'd' || b.prefix === 'l' ? b.prefix : null;
+  const files = Array.isArray(b.files) ? b.files : [];
+  if (!prefix || !files.length || files.length > 100) return json({ error: 'bad_request' }, 400);
+  for (const f of files) {
+    if (!NAME.test(f.name ?? '') || (f.ext !== 'json' && f.ext !== 'md') || typeof f.text !== 'string' || f.text.length > 3 * MB) return json({ error: 'bad_request' }, 400);
+  }
+  const urls: string[] = new Array(files.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(6, files.length) }, async () => {
+    while (next < files.length) {
+      const i = next++;
+      const f = files[i];
+      urls[i] = await store.putFile(`${prefix}/${f.name}.${f.ext}`, f.text!, TYPES[f.ext!], { ttlDays: prefix === 'd' ? DOC_DAYS + 1 : undefined });
+    }
+  }));
+  return json({ urls });
+}
+
 async function shareDoc(request: Request) {
   const uid = await signedIn(request);
   if (!uid) return json({ error: 'signed_out' }, 401);
@@ -493,6 +561,8 @@ export async function POST(request: Request): Promise<Response> {
   try {
     const a = action(request);
     if (a === 'upload') return await upload(request);
+    if (a === 'copy') return await copy(request);
+    if (a === 'text') return await texts(request);
     if (a === 'doc') return await shareDoc(request);
     if (a === 'library') return await publishLibrary(request);
     if (a === 'rotate') return await rotate(request);

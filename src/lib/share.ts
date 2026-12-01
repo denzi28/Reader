@@ -7,7 +7,7 @@ import { fileId } from './hash';
 import { t } from './i18n';
 import { assertRoom } from './plan';
 import {
-  createFolder, currentSpace, getDocFile, getFolderLog, getInkLog, getInkStamps, getMeta, listDocs, markPdfChanged,
+  createFolder, currentSpace, getDocFile, getFolderLog, getInkLog, getInkStamps, getMeta, getSyncRecord, listDocs, markPdfChanged,
   mergeInk, onLocalChange, patchMeta, putDocFile, requestPersistence, saveDoc,
 } from './storage';
 import type { DocMeta, InkLog } from './types';
@@ -179,28 +179,45 @@ export interface Progress { done: number; total: number }
  */
 export async function shareDocs(metas: DocMeta[], withNotes: boolean, onProgress?: (p: Progress) => void) {
   const list = withNotes ? metas : metas.filter((m) => !m.attached);
-  const files = await Promise.all(list.map(fileOf));
-  const total = files.reduce((n, f) => n + f.size, 0);
+  const total = list.reduce((n, m) => n + m.size, 0);
   if (total > DOC_LIMIT) throw new ShareError('too_big', explain('too_big', DOC_LIMIT));
-  // A few at a time; progress is what all of them have sent so far.
-  const loaded = list.map(() => 0);
-  const tell = () => onProgress?.({ done: loaded.reduce((a, b) => a + b, 0), total });
-  const items: Omit<ShareItem, 'size'>[] = new Array(list.length);
-  await pool(list.map((meta, i) => ({ meta, i })), 3, async ({ meta, i }) => {
-    const url = await upload('d', meta.id.slice(0, 16), files[i], extOf(meta), (n) => { loaded[i] = n; tell(); });
-    loaded[i] = files[i].size;
-    tell();
-    const item: Omit<ShareItem, 'size'> = describe(meta, url, await fingerprint(meta));
+  let done = 0;
+  const tell = () => onProgress?.({ done, total: list.length + 1 });
+  tell();
+  // The small things first, all together: notes, and the ink on each document.
+  const texts: TextFile[] = [];
+  const at: { meta: DocMeta; what: 'file' | 'ink'; inkAt?: number }[] = [];
+  const stamps = await getInkStamps(list.map((m) => m.id));
+  for (const meta of list) {
+    if (smallNote(meta)) {
+      texts.push({ name: meta.id.slice(0, 16), ext: 'md', text: await (await fileOf(meta)).text() });
+      at.push({ meta, what: 'file' });
+    }
     if (withNotes) {
       const log = await getInkLog(meta.id);
       if (inkCount(log)) {
-        item.ink = await upload('d', `${meta.id.slice(0, 16)}-ink`, new Blob([JSON.stringify(log)]), 'json');
-        item.inkAt = (await getInkStamps([meta.id])).get(meta.id) ?? Date.now();
+        texts.push({ name: `${meta.id.slice(0, 16)}-ink`, ext: 'json', text: JSON.stringify(log) });
+        at.push({ meta, what: 'ink', inkAt: stamps.get(meta.id) || Date.now() });
       }
     }
-    items[i] = item;
+  }
+  const files = new Map<string, string>();
+  const inks = new Map<string, { ink: string; inkAt?: number }>();
+  if (texts.length) {
+    const urls = await sendTexts('d', texts);
+    at.forEach((x, i) => (x.what === 'file' ? files.set(x.meta.id, urls[i]) : inks.set(x.meta.id, { ink: urls[i], inkAt: x.inkAt })));
+  }
+  done += 1;
+  tell();
+  // Then the files, a few at a time (from Drive by the server when they are there).
+  const drive = list.some((m) => !files.has(m.id)) ? await driveCopies() : new Map();
+  await pool(list.filter((m) => !files.has(m.id)), 3, async (meta) => {
+    files.set(meta.id, (await sendFile('d', meta, drive)).url);
+    done++;
+    tell();
   });
-  onProgress?.({ done: total, total });
+  const items = await Promise.all(list.map(async (meta) => ({ ...describe(meta, files.get(meta.id)!, await fingerprint(meta)), ...inks.get(meta.id) })));
+  onProgress?.({ done: 1, total: 1 });
   return post<{ code: string; expires: number }>('doc', { by: await myName(), items });
 }
 
@@ -218,6 +235,76 @@ function describe(meta: DocMeta, file: string, fp: string): Omit<ShareItem, 'siz
     file,
   };
 }
+
+// ---- sending files, as fast as we can ------------------------------------------
+/** Where each document's file is in the person's Google Drive (by document id), when sync has put it there. */
+async function driveCopies(): Promise<Map<string, { id: string; size: number }>> {
+  const out = new Map<string, { id: string; size: number }>();
+  try {
+    const { getAccessToken } = await import('./sync/google');
+    const token = await getAccessToken();
+    if (!token) return out;
+    const { listFiles } = await import('./sync/drive');
+    const files = (await listFiles(token, 'pdf-')).sort((a, b) => (a.modifiedTime < b.modifiedTime ? 1 : -1));
+    for (const f of files) {
+      const m = /^pdf-([A-Za-z0-9]+)\.pdf$/.exec(f.name);
+      if (m && !out.has(m[1])) out.set(m[1], { id: f.id, size: Number(f.size) || 0 });
+    }
+  } catch { /* no Drive: everything goes from this device */ }
+  return out;
+}
+
+const SMALL = 1024 * 1024;
+
+/**
+ * Sends a document's file. When the same file is in the person's Drive, the
+ * server copies it from there: the phone neither downloads nor uploads it.
+ */
+async function sendFile(prefix: 'd' | 'l', meta: DocMeta, drive: Map<string, { id: string; size: number }>) {
+  const remote = drive.get(meta.id);
+  if (remote && (meta.cloudOnly || remote.size === meta.size) && !(await getSyncRecord(meta.id)).pdfDirty) {
+    try {
+      const { getAccessToken } = await import('./sync/google');
+      const token = await getAccessToken();
+      if (token) {
+        return await call<{ url: string; size: number }>('copy', {
+          method: 'POST',
+          headers: { 'X-Drive-Token': token },
+          body: JSON.stringify({ prefix, drive: remote.id, name: meta.id.slice(0, 16), ext: extOf(meta) }),
+        });
+      }
+    } catch (err) {
+      if (err instanceof ShareError && (err.code === 'signed_out' || err.code === 'too_big' || err.code === 'offline')) throw err;
+      // Otherwise send it from here.
+    }
+  }
+  const blob = await fileOf(meta);
+  return { url: await upload(prefix, meta.id.slice(0, 16), blob, extOf(meta)), size: blob.size };
+}
+
+interface TextFile { name: string; ext: 'json' | 'md'; text: string }
+/** Small files (ink, typed notes) go together, a few requests in all instead of two each. */
+async function sendTexts(prefix: 'd' | 'l', files: TextFile[]) {
+  const urls: string[] = new Array(files.length);
+  const batches: number[][] = [];
+  let batch: number[] = [];
+  let bytes = 0;
+  files.forEach((f, i) => {
+    if (batch.length && (bytes + f.text.length > 3 * SMALL || batch.length >= 80)) { batches.push(batch); batch = []; bytes = 0; }
+    batch.push(i);
+    bytes += f.text.length;
+  });
+  if (batch.length) batches.push(batch);
+  await pool(batches, 2, async (b) => {
+    const res = await post<{ urls: string[] }>('text', { prefix, files: b.map((i) => files[i]) });
+    b.forEach((i, k) => { urls[i] = res.urls[k]; });
+  });
+  return urls;
+}
+
+/** A typed note small enough to go with the ink. */
+const smallNote = (meta: DocMeta) => meta.kind === 'note' && meta.size < SMALL;
+
 
 // ---- what comes in -----------------------------------------------------------
 export function fetchShare(code: string) {
@@ -533,39 +620,73 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
       // Starting: the code comes first, the documents after.
       if (!state?.code) await send();
       const quick = sends;
-      // What is on this device goes first; what has to come down from Drive after.
-      work.sort((a, b) => Number(Boolean(a.meta.cloudOnly)) - Number(Boolean(b.meta.cloudOnly)));
       sending = { done: 0, total: work.length, failed: 0 };
       changed();
+
+      // What each document still needs: its file, its ink, or both.
+      const files = new Map<string, { file: string; size: number }>();
+      const inks = new Map<string, { ink?: string; inkSize?: number; inkAt?: number }>();
+      for (const c of work) {
+        if (c.prev?.fp === c.fp) files.set(c.meta.id, { file: c.prev.file, size: c.prev.size });
+        if (!c.inkAt) inks.set(c.meta.id, {});
+        else if (c.prev?.ink && (c.prev.inkAt ?? 0) === c.inkAt) inks.set(c.meta.id, { ink: c.prev.ink, inkSize: c.prev.inkSize, inkAt: c.inkAt });
+      }
+      const ready = new Set<string>();
       let unsent = 0;
+      const finish = (c: (typeof work)[number]) => {
+        const f = files.get(c.meta.id);
+        const k = inks.get(c.meta.id);
+        if (!f || !k || ready.has(c.meta.id)) return;
+        ready.add(c.meta.id);
+        items.set(c.meta.id, { ...describe(c.meta, f.file, c.fp), size: f.size, ...k });
+        sending!.done++;
+        unsent++;
+      };
+
+      // 1. The small things, all together: ink, and typed notes.
+      const texts: TextFile[] = [];
+      const targets: { c: (typeof work)[number]; what: 'file' | 'ink' }[] = [];
+      for (const c of work) {
+        if (!inks.has(c.meta.id)) {
+          const log = await getInkLog(c.meta.id);
+          if (inkCount(log)) {
+            texts.push({ name: `${c.meta.id.slice(0, 16)}-ink`, ext: 'json', text: JSON.stringify(log) });
+            targets.push({ c, what: 'ink' });
+          } else inks.set(c.meta.id, {});
+        }
+        if (!files.has(c.meta.id) && smallNote(c.meta) && (await getDocFile(c.meta.id))) {
+          texts.push({ name: c.meta.id.slice(0, 16), ext: 'md', text: await (await getDocFile(c.meta.id))!.text() });
+          targets.push({ c, what: 'file' });
+        }
+      }
+      if (texts.length) {
+        const urls = await sendTexts('l', texts);
+        targets.forEach(({ c, what }, i) => {
+          if (what === 'ink') inks.set(c.meta.id, { ink: urls[i], inkSize: texts[i].text.length, inkAt: c.inkAt });
+          else files.set(c.meta.id, { file: urls[i], size: new Blob([texts[i].text]).size });
+        });
+      }
+      work.forEach(finish);
+      changed();
+      if (unsent) { unsent = 0; await send(); }
+
+      // 2. The files, a few at a time: the server copies those in Drive straight
+      // from there; the rest go from this device, those already on it first.
+      const rest = work.filter((c) => !ready.has(c.meta.id));
+      const drive = rest.length ? await driveCopies() : new Map();
+      const fromDrive = (c: (typeof work)[number]) => drive.has(c.meta.id);
+      rest.sort((a, b) => Number(!fromDrive(a) && Boolean(a.meta.cloudOnly)) - Number(!fromDrive(b) && Boolean(b.meta.cloudOnly)));
       let lastSend = Date.now();
-      await pool(work, 3, async ({ meta, fp, prev, inkAt }) => {
+      await pool(rest, 4, async (c) => {
         if (gen !== generation) return;
         try {
-          let file = prev?.fp === fp ? prev.file : undefined;
-          let size = prev?.fp === fp ? prev.size : meta.size;
-          if (!file) {
-            const blob = await fileOf(meta);
-            file = await upload('l', meta.id.slice(0, 16), blob, extOf(meta));
-            size = blob.size;
-          }
-          const item: ShareItem = { ...describe(meta, file, fp), size };
-          if (inkAt && prev?.ink && (prev.inkAt ?? 0) === inkAt) {
-            Object.assign(item, { ink: prev.ink, inkSize: prev.inkSize, inkAt });
-          } else if (inkAt) {
-            const log = await getInkLog(meta.id);
-            if (inkCount(log)) {
-              const body = new Blob([JSON.stringify(log)]);
-              Object.assign(item, { ink: await upload('l', `${meta.id.slice(0, 16)}-ink`, body, 'json'), inkSize: body.size, inkAt });
-            }
-          }
-          items.set(meta.id, item);
-          unsent++;
+          files.set(c.meta.id, await sendFile('l', c.meta, drive).then((r) => ({ file: r.url, size: r.size })));
+          finish(c);
         } catch (err) {
           if (err instanceof ShareError && (err.code === 'signed_out' || err.code === 'offline')) throw err;
           sending!.failed++;
+          sending!.done++;
         }
-        sending!.done++;
         changed();
         // Friends get the documents as they go: the list goes out every 8 documents or 20 seconds.
         if (unsent >= 8 || (unsent && Date.now() - lastSend > 20_000)) {

@@ -63,5 +63,10 @@
         }
       ]
     }
-  ]
+  ],
+  "functions": {
+    "api/share.ts": {
+      "maxDuration": 60
+    }
+  }
 }

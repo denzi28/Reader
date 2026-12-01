@@ -404,6 +404,11 @@ a file (a changed note, a PDF with an added page) is only replaced when it was n
 removed by the follower stays removed. What was taken from each followed library is kept per device in
 `reader.follows.<space>` (Drive then carries the documents to the person's other devices).
 
+Sending is made as quick as it can be: ink and typed notes go together, a few requests in all (`/share/text`); a file
+already in the person's Google Drive is copied by the server straight from there (`/share/copy`, with the app's Drive
+access token), so the phone neither downloads nor uploads it; only files not in Drive yet (or changed here since) go up
+from the device.
+
 Server: `api/share.ts` (rewritten from `/api/auth/share/:action`, so the session cookie reaches it) hands out Vercel Blob
 client-upload tokens and keeps each code's manifest at `s/<CODE>.json`; files go from the browser straight to the store
 (`d/…` for document codes, deleted by Blob after 7 days with `ttlDays`; `l/…` for libraries, removed when no longer
