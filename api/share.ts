@@ -20,7 +20,11 @@
 //   POST /api/auth/share/library  → publishes the caller's library list; makes a code the first time
 //   POST /api/auth/share/rotate   → a new code for the library; the old one stops working
 //   POST /api/auth/share/stop     → stops sharing the library; its files are removed
-//   GET  /api/auth/share/cleanup  ← the daily cron: removes library files no list mentions
+//   GET  /api/auth/share/cleanup  ← the daily cron: removes library files no list mentions, and what
+//                                   followers sent to libraries no longer shared
+//   POST /api/auth/share/settings → { collab } turns "both ways" on or off for the caller's library
+//   POST /api/auth/share/contribute → a follower sends their ink on a both-ways library's documents
+//   GET  /api/auth/share/contribs → the owner's view of what followers sent (signed addresses)
 //   GET  /api/auth/share/r2check  → tries every R2 step once (sets the bucket's CORS and clean-up rules)
 //
 // Layout: d/… document-code files (deleted by the store itself after 7-8 days),
@@ -92,6 +96,15 @@ export interface Manifest {
   updated: number;
   expires?: number;
   items: ShareItem[];
+  /** Both ways: people following the library may send their notes on its documents back. */
+  collab?: boolean;
+}
+
+/** What one follower sent back to a library shared both ways: their ink per document. */
+interface Contribution {
+  by?: string;
+  updated: number;
+  docs: Record<string, { ink: string; inkAt: number }>;
 }
 
 // ---- storage (swappable so it can be tried without a real store) ----------
@@ -199,6 +212,8 @@ const blobStore: Store = {
 
 // ---- Cloudflare R2 (S3-compatible), with files from Vercel Blob still readable ----
 const R2_REF = /^r2:((?:d|l|s|o|t)\/[A-Za-z0-9._-]{1,160})$/;
+/** c/<CODE>/<follower>.json: what one follower sent back; their ink files sit next to it. */
+const CONTRIB = /^c\/([23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8})\/([0-9a-f]{40})\.json$/;
 const isR2 = (ref: string) => ref.startsWith('r2:');
 const r2Url = (key: string, query = '') => `https://${R2.account}.r2.cloudflarestorage.com/${R2.bucket}/${key}${query}`;
 
@@ -700,7 +715,7 @@ async function myLibrary(request: Request) {
   if (!uid) return json({ error: 'signed_out' }, 401);
   const code = await libraryCode(await ownerKey(uid));
   const m = code ? await readManifest(code) : null;
-  return json({ code: m ? code : null, items: m?.items ?? [], updated: m?.updated ?? null, limit: LIBRARY_LIMIT, store: store.kind });
+  return json({ code: m ? code : null, items: m?.items ?? [], updated: m?.updated ?? null, limit: LIBRARY_LIMIT, store: store.kind, collab: Boolean(m?.collab) });
 }
 
 async function publishLibrary(request: Request) {
@@ -734,12 +749,12 @@ async function publishLibrary(request: Request) {
     code = await freshCode();
     await store.write(`o/${owner}.json`, { code });
   }
-  const m: Manifest = { v: 1, kind: 'lib', by: str(b.by, 60), created: before?.created ?? now, updated: now, items };
+  const m: Manifest = { v: 1, kind: 'lib', by: str(b.by, 60), created: before?.created ?? now, updated: now, items, ...(before?.collab ? { collab: true } : {}) };
   await store.write(`s/${code}.json`, m);
   // Files the library no longer lists are removed.
   const listed = new Set(filesOf(m));
   await store.remove(filesOf(before).filter((u) => !listed.has(u)));
-  return json({ code, size: total, limit: LIBRARY_LIMIT, updated: now, store: store.kind });
+  return json({ code, size: total, limit: LIBRARY_LIMIT, updated: now, store: store.kind, collab: Boolean(m.collab) });
 }
 
 async function rotate(request: Request) {
@@ -762,8 +777,78 @@ async function stop(request: Request) {
   const owner = await ownerKey(uid);
   const code = await libraryCode(owner);
   const m = code ? await readManifest(code) : null;
-  await store.remove([...filesOf(m), ...(code ? [`s/${code}.json`] : []), `o/${owner}.json`]);
+  const sentBack = code ? (await store.listAll(`c/${code}/`)).map((b) => b.url) : [];
+  await store.remove([...filesOf(m), ...sentBack, ...(code ? [`s/${code}.json`] : []), `o/${owner}.json`]);
   return json({ ok: true });
+}
+
+// ---- both ways: what followers write comes back to the owner --------------------
+async function settings(request: Request) {
+  const uid = await signedIn(request);
+  if (!uid) return json({ error: 'signed_out' }, 401);
+  const code = await libraryCode(await ownerKey(uid));
+  const m = code ? await readManifest(code) : null;
+  if (!code || !m) return json({ error: 'not_sharing' }, 404);
+  const b = (await request.json().catch(() => ({}))) as { collab?: unknown };
+  m.collab = b.collab === true;
+  if (!m.collab) delete m.collab;
+  m.updated = Date.now();
+  await store.write(`s/${code}.json`, m);
+  return json({ collab: Boolean(m.collab), updated: m.updated });
+}
+
+/** A follower of a both-ways library sends their ink on its documents (the whole log per document). */
+async function contribute(request: Request) {
+  const uid = await signedIn(request);
+  if (!uid) return json({ error: 'signed_out' }, 401);
+  const b = (await request.json().catch(() => ({}))) as { code?: string; by?: unknown; docs?: { id?: string; inkAt?: unknown; ink?: unknown }[] };
+  const code = cleanCode(b.code);
+  const m = code ? await readManifest(code) : null;
+  if (!code || !m || m.kind !== 'lib') return json({ error: 'not_found' }, 404);
+  if (!m.collab) return json({ error: 'not_collab' }, 403);
+  const listed = new Set(m.items.map((i) => i.id));
+  const docs = Array.isArray(b.docs) ? b.docs : [];
+  if (!docs.length || docs.length > 200) return json({ error: 'bad_request' }, 400);
+  for (const d of docs) {
+    if (typeof d.id !== 'string' || !listed.has(d.id) || typeof d.ink !== 'string' || d.ink.length > 3 * MB) return json({ error: 'bad_request' }, 400);
+  }
+  const me = await ownerKey(uid);
+  const path = `c/${code}/${me}.json`;
+  const prev = ((await store.read(path)) as Contribution | null) ?? { updated: 0, docs: {} };
+  const old: string[] = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(6, docs.length) }, async () => {
+    while (next < docs.length) {
+      const d = docs[next++];
+      const ink = await store.putFile(`c/${code}/${me}-${d.id!.slice(0, 16)}.json`, d.ink as string, 'application/json', {});
+      if (prev.docs[d.id!]) old.push(prev.docs[d.id!].ink);
+      prev.docs[d.id!] = { ink, inkAt: num(d.inkAt) };
+    }
+  }));
+  const out: Contribution = { by: str(b.by, 60), updated: Date.now(), docs: prev.docs };
+  await store.write(path, out);
+  await store.remove(old);
+  return json({ ok: true, updated: out.updated });
+}
+
+/** The owner's view: what each follower sent, with signed addresses to fetch the ink from. */
+async function contributions(request: Request) {
+  const uid = await signedIn(request);
+  if (!uid) return json({ error: 'signed_out' }, 401);
+  const code = await libraryCode(await ownerKey(uid));
+  const m = code ? await readManifest(code) : null;
+  if (!code || !m?.collab) return json({ collab: false, from: [] });
+  const from = [];
+  for (const b of await store.listAll(`c/${code}/`)) {
+    const hit = CONTRIB.exec(b.pathname);
+    if (!hit) continue;
+    const c = (await store.read(b.pathname)) as Contribution | null;
+    if (!c) continue;
+    const docs: Record<string, { inkAt: number; url: string }> = {};
+    for (const [id, d] of Object.entries(c.docs ?? {})) docs[id] = { inkAt: d.inkAt, url: await store.downloadUrl(d.ink) };
+    from.push({ key: hit[2], by: c.by, updated: c.updated, docs });
+  }
+  return json({ collab: true, from });
 }
 
 /**
@@ -785,10 +870,14 @@ async function cleanup(request: Request) {
     else for (const u of filesOf(raw)) listed.add(u);
   }
   await store.remove(expired);
+  // What followers sent back to libraries no longer shared (stopped, or a new code).
+  const live = new Set((await store.listAll('s/')).map((b) => b.pathname));
+  const stale = (await store.listAll('c/')).filter((b) => !live.has(`s/${b.pathname.split('/')[1]}.json`)).map((b) => b.url);
+  await store.remove(stale);
   const old = Date.now() - 6 * 3600_000;
   const orphans = (await store.listAll('l/')).filter((b) => b.uploadedAt < old && !listed.has(b.url)).map((b) => b.url);
   await store.remove(orphans);
-  return json({ removed: orphans.length, expired: expired.length });
+  return json({ removed: orphans.length, expired: expired.length, sentBack: stale.length });
 }
 
 /**
@@ -839,6 +928,7 @@ export async function GET(request: Request): Promise<Response> {
   const a = action(request);
   if (a === 'get') return getShare(request);
   if (a === 'library') return myLibrary(request);
+  if (a === 'contribs') return contributions(request);
   if (a === 'cleanup') return cleanup(request);
   if (a === 'r2check') return r2check();
   return json({ error: 'not_found' }, 404);
@@ -857,6 +947,8 @@ export async function POST(request: Request): Promise<Response> {
     if (a === 'library') return await publishLibrary(request);
     if (a === 'rotate') return await rotate(request);
     if (a === 'stop') return await stop(request);
+    if (a === 'settings') return await settings(request);
+    if (a === 'contribute') return await contribute(request);
     return json({ error: 'not_found' }, 404);
   } catch (err) {
     // Kept in the function's logs (no document contents, only what went wrong).

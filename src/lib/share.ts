@@ -45,6 +45,8 @@ export interface Manifest {
   updated: number;
   expires?: number;
   items: ShareItem[];
+  /** Both ways: followers' notes on these documents go back to the owner (and from there to everyone). */
+  collab?: boolean;
 }
 
 /** "ABCD2345" → "ABCD-2345". */
@@ -361,6 +363,10 @@ export interface Follow {
   seen: Record<string, { fp?: string; inkAt?: number; local?: string }>;
   /** When the list last changed there, as last brought in: an unchanged list needs no work. */
   updated?: number;
+  /** The owner shares both ways: what is written here on their documents goes back to them. */
+  collab?: boolean;
+  /** Per document: the ink stamp last sent back. */
+  sent?: Record<string, number>;
 }
 
 const followsKey = () => `reader.follows.${currentSpace()}`;
@@ -525,6 +531,7 @@ export async function follow(m: Manifest, onProgress?: (p: Progress) => void) {
     list.push(f);
   }
   f.ended = false;
+  f.collab = Boolean(m.collab);
   // The folder is made when the first document comes (a library still being sent may be empty).
   if (m.items.length) f.folder ??= await folderFor(m.by);
   const result = await receive(m, { folder: f.folder, follow: f, onProgress });
@@ -533,6 +540,16 @@ export async function follow(m: Manifest, onProgress?: (p: Progress) => void) {
   f.by = m.by ?? f.by;
   putFollows(list);
   return result;
+}
+
+/** The library being followed that a document came from, or null (then it is the reader's own to remove). */
+export function followedFrom(id: string): Follow | null {
+  return getFollows().find((f) => !f.ended && f.seen[id]) ?? null;
+}
+
+/** The library being followed whose documents a folder holds, or null. */
+export function followedFolder(folder: string): Follow | null {
+  return getFollows().find((f) => !f.ended && f.folder === folder) ?? null;
 }
 
 export function unfollow(code: string) {
@@ -552,6 +569,7 @@ export function checkFollows(): Promise<number> {
           const m = await fetchShare(f.code);
           if (m.kind !== 'lib') continue;
           f.checkedAt = Date.now();
+          f.collab = Boolean(m.collab);
           if (f.updated === m.updated) continue; // nothing new there
           if (m.items.length) f.folder ??= await folderFor(m.by);
           const r = await receive(m, { folder: f.folder, follow: f });
@@ -568,8 +586,155 @@ export function checkFollows(): Promise<number> {
     } finally {
       checking = null;
     }
+    // Anything written here while away goes back to both-ways libraries.
+    void sendBack().catch(() => undefined);
     return n;
   })());
+}
+
+// ---- both ways: notes go back to the owner, and come in from followers ----------
+let sendingBack: Promise<void> | null = null;
+/**
+ * Sends the ink written here on documents of libraries shared both ways back to
+ * their owners: a document's whole log, when something in it is newer than what
+ * came from the owner and than what was sent before. The owner keeps only what
+ * this person added (or changed of their own).
+ */
+export function sendBack(): Promise<void> {
+  return (sendingBack ??= (async () => {
+    try {
+      const list = getFollows();
+      const by = await myName();
+      const dirty = getDirty();
+      let changedAny = false;
+      for (const f of list) {
+        if (f.ended || !f.collab) continue;
+        const ids = Object.keys(f.seen);
+        const stamps = await getInkStamps(ids);
+        const docs: { id: string; inkAt: number; ink: string }[] = [];
+        for (const id of ids) {
+          const stamp = stamps.get(id) ?? 0;
+          const meta = await getMeta(id);
+          if (!meta || meta.deleted) continue;
+          const newer = stamp > (f.seen[id].inkAt ?? 0) && stamp > (f.sent?.[id] ?? 0);
+          if (!dirty.has(id) && !newer) continue;
+          docs.push({ id, inkAt: stamp, ink: JSON.stringify(await getInkLog(id)) });
+        }
+        // A few documents per request, kept under the size a request may carry.
+        let batch: typeof docs = [];
+        let bytes = 0;
+        const flush = async () => {
+          if (!batch.length) return;
+          try {
+            await post('contribute', { code: f.code, by, docs: batch });
+            f.sent ??= {};
+            for (const d of batch) { f.sent[d.id] = d.inkAt; dirty.delete(d.id); }
+            putDirty(dirty);
+            changedAny = true;
+          } catch (err) {
+            if (err instanceof ShareError && err.code === 'not_collab') f.collab = false;
+            else throw err;
+          }
+          batch = [];
+          bytes = 0;
+        };
+        for (const d of docs) {
+          if (bytes + d.ink.length > 2 * SMALL) await flush();
+          batch.push(d);
+          bytes += d.ink.length;
+        }
+        await flush();
+      }
+      if (changedAny || list.some((f) => f.collab === false)) putFollows(list);
+    } finally {
+      sendingBack = null;
+    }
+  })());
+}
+
+/** Documents written on here since their ink last went back (kept, so a closed app sends them next time). */
+const dirtyKey = () => `reader.backdirty.${currentSpace()}`;
+function getDirty(): Set<string> {
+  try { return new Set(JSON.parse(localStorage.getItem(dirtyKey()) ?? '[]') as string[]); } catch { return new Set(); }
+}
+function putDirty(ids: Set<string>) {
+  try { localStorage.setItem(dirtyKey(), JSON.stringify([...ids])); } catch { /* the stamps still catch most of it */ }
+}
+
+let backTimer = 0;
+let backSince = 0;
+/** Ink written on a both-ways document goes back 20 seconds after the last stroke (at most a minute after the first). */
+function sendBackSoon(id: string) {
+  if (!getFollows().some((f) => f.collab && !f.ended && f.seen[id])) return;
+  const dirty = getDirty();
+  dirty.add(id);
+  putDirty(dirty);
+  const now = Date.now();
+  if (!backSince) backSince = now;
+  clearTimeout(backTimer);
+  backTimer = window.setTimeout(() => { backSince = 0; void sendBack().catch(() => undefined); }, Math.min(QUIET, backSince + GAP - now));
+}
+
+/** What came back from followers, per follower and document: the ink stamp taken, and the strokes that are theirs. */
+type Taken = Record<string, Record<string, { inkAt: number; ids: string[] }>>;
+const takenKey = () => `reader.sentback.${currentSpace()}`;
+function getTaken(): Taken {
+  try { return JSON.parse(localStorage.getItem(takenKey()) ?? '{}') as Taken; } catch { return {}; }
+}
+
+let pulling: Promise<number> | null = null;
+/**
+ * The owner's side: brings in what followers of a both-ways library wrote.
+ * From each follower only their own strokes and marks are taken: new ones, and
+ * changes to the ones they added before, never changes to anyone else's.
+ */
+export function takeFromFollowers(): Promise<number> {
+  return (pulling ??= (async () => {
+    let n = 0;
+    try {
+      const res = await call<{ collab: boolean; from: { key: string; by?: string; docs: Record<string, { inkAt: number; url: string }> }[] }>('contribs');
+      const state = libraryState();
+      if (state && Boolean(state.collab) !== res.collab) keepLibrary({ ...state, collab: res.collab });
+      if (!res.collab) return 0;
+      const taken = getTaken();
+      const inked: string[] = [];
+      for (const person of res.from) {
+        const mine = (taken[person.key] ??= {});
+        for (const [id, d] of Object.entries(person.docs)) {
+          const had = mine[id];
+          if (had && had.inkAt >= d.inkAt) continue;
+          const meta = await getMeta(id);
+          if (!meta || meta.deleted) continue;
+          const theirs = JSON.parse(await (await download(d.url)).text()) as InkLog;
+          const own = await getInkLog(id);
+          const before = new Set(had?.ids ?? []);
+          const keep: InkLog = {};
+          for (const [sid, entry] of Object.entries(theirs)) if (!own[sid] || before.has(sid)) keep[sid] = entry;
+          if (await mergeInk(id, keep)) { inked.push(id); n++; }
+          mine[id] = { inkAt: d.inkAt, ids: [...new Set([...before, ...Object.keys(keep)])] };
+        }
+      }
+      try { localStorage.setItem(takenKey(), JSON.stringify(taken)); } catch { /* taken again next time; merging twice changes nothing */ }
+      if (inked.length) {
+        void import('./sync/engine').then(({ announceArrivals, syncDoc }) => {
+          announceArrivals([], inked);
+          for (const id of inked) void syncDoc(id);
+        });
+        sendSoon(); // and on to everyone following
+      }
+    } finally {
+      pulling = null;
+    }
+    return n;
+  })());
+}
+
+/** Turns "both ways" on or off for the library shared from here. */
+export async function setBothWays(on: boolean) {
+  const res = await post<{ collab: boolean; updated: number }>('settings', { collab: on });
+  const s = libraryState();
+  if (s) keepLibrary({ ...s, collab: res.collab });
+  return res.collab;
 }
 
 // ---- the library, shared -----------------------------------------------------
@@ -581,6 +746,8 @@ interface LibraryState {
   skipped?: number;
   /** Where the server keeps files now; files still in the old store are sent again. */
   store?: 'blob' | 'r2';
+  /** Both ways: followers' notes come back here. */
+  collab?: boolean;
 }
 
 const libKey = () => `reader.libshare.${currentSpace()}`;
@@ -675,9 +842,9 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
         if (gen !== generation) throw new ShareError('stopped', '');
         sends++;
         const list = chosen.flatMap((c) => items.get(c.meta.id) ?? []);
-        const res = await post<{ code: string; size: number; updated: number; store?: 'blob' | 'r2' }>('library', { by, items: list });
+        const res = await post<{ code: string; size: number; updated: number; store?: 'blob' | 'r2'; collab?: boolean }>('library', { by, items: list });
         if (gen !== generation) return; // stopped meanwhile
-        state = { code: res.code, items: list, updated: res.updated, size: res.size, skipped, store: res.store };
+        state = { code: res.code, items: list, updated: res.updated, size: res.size, skipped, store: res.store, collab: res.collab };
         keepLibrary(state);
       };
       const work = chosen.filter((c) => !fresh(c));
@@ -830,6 +997,8 @@ export function startSharing() {
   const soon = sendSoon;
   // What is added or written here goes out by itself…
   onLocalChange(soon);
+  // Ink written on a both-ways library's documents goes back to its owner.
+  onLocalChange((id, kind) => { if (kind === 'ink') sendBackSoon(id); });
   // …and so does what sync brings from the person's other devices.
   void import('./sync/engine').then(({ subscribe }) => {
     let last = 0;
@@ -852,9 +1021,16 @@ export function startSharing() {
     void refreshLibrary().then((st) => { if (st.code) schedule(15_000); }).catch(() => undefined);
   }
 
+  let lastTake = 0;
   const look = () => {
+    if (document.visibilityState !== 'visible') return;
+    // The owner of a both-ways library looks for what followers wrote.
+    if (libraryState()?.collab && Date.now() - lastTake > 45_000) {
+      lastTake = Date.now();
+      void takeFromFollowers().catch(() => undefined);
+    }
     const live = getFollows().filter((f) => !f.ended);
-    if (!live.length || document.visibilityState !== 'visible') return;
+    if (!live.length) return;
     if (Date.now() - lastCheck < CHECK) return;
     lastCheck = Date.now();
     void checkFollows();

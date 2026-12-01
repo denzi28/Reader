@@ -28,7 +28,7 @@ import { Cover } from './Cover';
 import type { NoteKind, NotebookSpec } from '../lib/notebookSpec';
 import { DownloadDialog } from './DownloadDialog';
 import { ReceiveDialog, ShareCenter, ShareDocDialog } from './ShareDialogs';
-import { startSharing, takePendingCode } from '../lib/share';
+import { followedFolder, followedFrom, startSharing, takePendingCode } from '../lib/share';
 import { NewNote } from './NewNote';
 import type { ToolId } from './toolList';
 
@@ -539,7 +539,23 @@ export function Library(props: Props) {
     </button>
   );
 
+  /**
+   * What comes from a library being followed is not the reader's to remove while
+   * following: it says so, and how to stop following. True when it may go.
+   */
+  const mayRemove = (d: DocMeta) => {
+    const from = followedFrom(d.id);
+    if (!from) return true;
+    window.alert(t('“{name}” comes from a shared library you follow ({by}), so it can’t be removed while you follow it. To remove it, stop following first: Share → Libraries you follow → Unfollow.', { name: d.name, by: from.by ?? t('a friend') }));
+    return false;
+  };
+
   const removeFolder = async (f: Folder) => {
+    const from = followedFolder(f.id);
+    if (from) {
+      window.alert(t('This folder holds a shared library you follow ({by}), so it can’t be deleted while you follow it. To delete it, stop following first: Share → Libraries you follow → Unfollow.', { by: from.by ?? t('a friend') }));
+      return;
+    }
     const n = counts.get(f.id) ?? 0;
     const question = n
       ? t('Delete the folder “{name}”? The {docs} in it will go back to your library.', { name: f.name, docs: plural(n, 'document', 'documents') })
@@ -680,7 +696,7 @@ export function Library(props: Props) {
           aria-label={t('Remove {name}', { name: d.name })}
           title={t('Remove from this device')}
           onClick={async () => {
-            if (window.confirm(t('Remove “{name}” and its notes from this device?', { name: d.name }))) {
+            if (mayRemove(d) && window.confirm(t('Remove “{name}” and its notes from this device?', { name: d.name }))) {
               await deleteDoc(d.id);
               void refresh();
             }
@@ -1125,7 +1141,7 @@ export function Library(props: Props) {
           onRemove={async () => {
             const d = menuFor;
             setMenuFor(null);
-            if (window.confirm(t('Remove “{name}” and its notes from this device?', { name: d.name }))) { await deleteDoc(d.id); void refresh(); }
+            if (mayRemove(d) && window.confirm(t('Remove “{name}” and its notes from this device?', { name: d.name }))) { await deleteDoc(d.id); void refresh(); }
           }}
         />
       )}

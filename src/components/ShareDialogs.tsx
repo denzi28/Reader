@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { count, t } from '../lib/i18n';
 import {
   checkFollows, cleanCode, libraryProgress, fetchShare, follow, getFollows, libraryState, onShareChange, publishLibrary, receive, refreshLibrary,
-  rotateLibraryCode, shareDocs, showCode, sizeText, stopLibrary, unfollow, withPageNotes, LIBRARY_LIMIT,
+  rotateLibraryCode, setBothWays, shareDocs, showCode, sizeText, stopLibrary, unfollow, withPageNotes, LIBRARY_LIMIT,
   type Follow, type Manifest, type Progress,
 } from '../lib/share';
 import { ShareError } from '../lib/share';
@@ -375,6 +375,13 @@ export function ShareCenter({ onClose, onEnterCode }: { onClose: () => void; onE
                         {sending.failed > 0 && <p className="share-warn">{t('{what} could not be sent; they will be tried again.', { what: count(sending.failed, 'document', 'documents') })}</p>}
                       </div>
                     )}
+                    <button className="me-row share-switch" role="switch" aria-checked={Boolean(lib.collab)} onClick={() => void run(t('Saving…'), () => setBothWays(!lib.collab))}>
+                      <span className="me-row-text">
+                        <span className="me-row-title">{t('Both ways')}</span>
+                        <span className="me-row-sub">{t('Notes that people with the code write on these documents come to you too, and from you to everyone')}</span>
+                      </span>
+                      <span className={`switch${lib.collab ? ' on' : ''}`} aria-hidden="true" />
+                    </button>
                     {Boolean(lib.skipped) && <p className="share-warn">{t('{what} did not fit in {max} and are not shared.', { what: count(lib.skipped!, 'document', 'documents'), max: size(LIBRARY_LIMIT) })}</p>}
                     <div className="share-links">
                       <button disabled={Boolean(sending)} onClick={sendLibrary}><SyncIcon />{t('Send now')}</button>
@@ -399,6 +406,7 @@ export function ShareCenter({ onClose, onEnterCode }: { onClose: () => void; onE
                     <span>
                       <b>{f.by ?? showCode(f.code)}</b>
                       <small>{f.ended ? t('This code no longer works') : f.checkedAt ? t('Checked {when}', { when: ago(f.checkedAt) }) : showCode(f.code)}</small>
+                      {!f.ended && f.collab && <small className="share-both">{t('Both ways: your notes on their documents go to them too')}</small>}
                     </span>
                     <button className="chip-button" onClick={() => {
                       if (window.confirm(t('Stop following? What you already have stays in your library.'))) unfollow(f.code);

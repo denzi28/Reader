@@ -511,4 +511,10 @@ export const trLibrary: Record<string, string> = {
   "You can close this; sending carries on while Leafpage is open. Friends get each document as it arrives.": "Bu pencereyi kapatabilirsin; Leafpage açık olduğu sürece gönderme sürer. Arkadaşların her belgeyi geldikçe alır.",
   "{what} could not be sent; they will be tried again.": "{what} gönderilemedi; yeniden denenecek.",
   "You follow {name}. Nothing has arrived yet; the library may still be on its way. Documents will appear by themselves as they come.": "Artık takiptesin ({name}). Henüz bir şey gelmedi; kütüphane hâlâ gönderiliyor olabilir. Belgeler geldikçe kendiliğinden eklenecek.",
+  "Both ways": "Karşılıklı",
+  "Notes that people with the code write on these documents come to you too, and from you to everyone": "Kodu olanların bu belgelere aldığı notlar sana da gelir, senden de herkese gider",
+  "Both ways: your notes on their documents go to them too": "Karşılıklı: onun belgelerine aldığın notlar ona da gidiyor",
+  "“{name}” comes from a shared library you follow ({by}), so it can’t be removed while you follow it. To remove it, stop following first: Share → Libraries you follow → Unfollow.": "“{name}”, takip ettiğin paylaşılan bir kütüphaneden ({by}) geliyor; takip ederken silinemez. Silmek istersen önce takibi bırak: Paylaş → Takip ettiğin kütüphaneler → Takibi bırak.",
+  "This folder holds a shared library you follow ({by}), so it can’t be deleted while you follow it. To delete it, stop following first: Share → Libraries you follow → Unfollow.": "Bu klasörde takip ettiğin paylaşılan bir kütüphane ({by}) var; takip ederken silinemez. Silmek istersen önce takibi bırak: Paylaş → Takip ettiğin kütüphaneler → Takibi bırak.",
+  "a friend": "bir arkadaşın",
 };
