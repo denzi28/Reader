@@ -637,6 +637,15 @@ function emitInk(id: string) {
   inkListeners.get(id)?.forEach((fn) => fn());
 }
 
+/**
+ * Documents or ink that arrived some other way (a followed library): the shelf
+ * and any open reader show them at once, as they do for what sync brings.
+ */
+export function announceArrivals(ids: string[], inkIds: string[]) {
+  inkIds.forEach(emitInk);
+  if (ids.length || inkIds.length) shelfChanged();
+}
+
 /** Brings every document on this device and in Drive up to date. */
 export function syncAll(options: { auto?: boolean } = {}) {
   return exclusive(async () => {

@@ -339,6 +339,8 @@ export interface Follow {
   ended?: boolean;
   /** Per document: the file and ink last taken from it, and the note text as it arrived. */
   seen: Record<string, { fp?: string; inkAt?: number; local?: string }>;
+  /** When the list last changed there, as last brought in: an unchanged list needs no work. */
+  updated?: number;
 }
 
 const followsKey = () => `reader.follows.${currentSpace()}`;
@@ -385,6 +387,7 @@ interface ReceiveResult { added: number; updated: number; ids: string[] }
 export async function receive(m: Manifest, options: { folder?: string; follow?: Follow; onProgress?: (p: Progress) => void } = {}): Promise<ReceiveResult> {
   const { follow, onProgress } = options;
   const out: ReceiveResult = { added: 0, updated: 0, ids: [] };
+  const inked: string[] = [];
   // Documents first, so the notes made for their pages find them.
   const items = [...m.items].sort((a, b) => Number(Boolean(a.attached)) - Number(Boolean(b.attached)));
   const total = items.reduce((n, i) => n + i.size + (i.inkSize ?? 0), 0);
@@ -415,6 +418,7 @@ export async function receive(m: Manifest, options: { folder?: string; follow?: 
       if (await mergeInk(item.id, log)) {
         if (!touched) out.updated++;
         touched = true;
+        inked.push(item.id);
       }
     }
     done += item.inkSize ?? 0;
@@ -425,8 +429,11 @@ export async function receive(m: Manifest, options: { folder?: string; follow?: 
   // A few at a time: the documents, then the notes made for their pages.
   await pool(items.filter((i) => !i.attached), 3, one);
   await pool(items.filter((i) => i.attached), 3, one);
-  // Send what arrived on to Drive (ink merged in doesn't announce itself).
-  void import('./sync/engine').then(({ syncDoc }) => { for (const id of out.ids) void syncDoc(id); });
+  // Show it at once (no reload), and send it on to Drive (ink merged in doesn't announce itself).
+  void import('./sync/engine').then(({ syncDoc, announceArrivals }) => {
+    announceArrivals(out.ids, inked);
+    for (const id of out.ids) void syncDoc(id);
+  });
   requestPersistence();
   return out;
 }
@@ -501,6 +508,7 @@ export async function follow(m: Manifest, onProgress?: (p: Progress) => void) {
   // The folder is made when the first document comes (a library still being sent may be empty).
   if (m.items.length) f.folder ??= await folderFor(m.by);
   const result = await receive(m, { folder: f.folder, follow: f, onProgress });
+  f.updated = m.updated;
   f.checkedAt = Date.now();
   f.by = m.by ?? f.by;
   putFollows(list);
@@ -523,8 +531,11 @@ export function checkFollows(): Promise<number> {
         try {
           const m = await fetchShare(f.code);
           if (m.kind !== 'lib') continue;
+          f.checkedAt = Date.now();
+          if (f.updated === m.updated) continue; // nothing new there
           if (m.items.length) f.folder ??= await folderFor(m.by);
           const r = await receive(m, { folder: f.folder, follow: f });
+          f.updated = m.updated;
           n += r.added + r.updated;
           f.by = m.by ?? f.by;
           f.checkedAt = Date.now();
@@ -596,6 +607,12 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
   return (publishing ??= (async () => {
     const gen = generation;
     try {
+      // On its own, a send first asks what the list holds now: another of the person's
+      // devices may have sent (or stopped sharing) meanwhile.
+      if (options.onlyIfChanged) {
+        const now = await refreshLibrary();
+        if (!now.code) return { code: null, items: [], updated: null };
+      }
       const before = new Map((libraryState()?.items ?? []).map((i) => [i.id, i]));
       const theirs = followedIds();
       const docs = (await listDocs())
@@ -738,19 +755,36 @@ export async function stopLibrary() {
 }
 
 // ---- keeping it all up to date in the background ------------------------------
-const QUIET = 3 * 60_000; // after the last change
-const GAP = 15 * 60_000; // between two sends
-const CHECK = 15 * 60_000; // between looks at followed libraries
+const QUIET = 20_000; // after the last change
+const GAP = 60_000; // between two sends
+const CHECK = 30_000; // between looks at followed libraries, while Leafpage is on screen
 let timer = 0;
 let lastSent = 0;
 let lastCheck = 0;
 let started = false;
+
+let pendingSince = 0;
+/**
+ * Something changed: it goes out 20 seconds after the last change, but never
+ * later than a minute after the first (so writing on and on still goes out), and
+ * never sooner than a minute after the last send.
+ */
+function sendSoon() {
+  if (!libraryState()?.code) return;
+  const now = Date.now();
+  if (!pendingSince) pendingSince = now;
+  const due = Math.max(Math.min(now + QUIET, pendingSince + GAP), lastSent + GAP);
+  schedule(due - now);
+}
 
 function schedule(delay: number) {
   clearTimeout(timer);
   timer = window.setTimeout(() => {
     if (!libraryState()?.code) return;
     if (navigator.onLine === false) return schedule(GAP);
+    // A send still running: this one waits for it, so what changed meanwhile goes too.
+    if (publishing) { void publishing.catch(() => undefined).finally(() => schedule(QUIET)); return; }
+    pendingSince = 0;
     lastSent = Date.now();
     void publishLibrary({ onlyIfChanged: true }).catch((err) => {
       if (err instanceof ShareError && err.code === 'signed_out') return;
@@ -763,24 +797,45 @@ function schedule(delay: number) {
 export function startSharing() {
   if (started || typeof window === 'undefined') return;
   started = true;
-  onLocalChange(() => {
-    if (!libraryState()?.code) return;
-    schedule(Math.max(QUIET, lastSent + GAP - Date.now()));
+  const soon = sendSoon;
+  // What is added or written here goes out by itself…
+  onLocalChange(soon);
+  // …and so does what sync brings from the person's other devices.
+  void import('./sync/engine').then(({ subscribe }) => {
+    let last = 0;
+    subscribe((st) => {
+      if (st.lastSyncedAt && st.lastSyncedAt !== last) {
+        last = st.lastSyncedAt;
+        soon();
+      }
+    });
   });
+  // Any of the person's devices sends: ask once whether the library is shared
+  // (it may have been turned on elsewhere).
+  // Once an hour per device is enough when it isn’t shared from here yet.
+  const key = `reader.libcheck.${currentSpace()}`;
+  let lastAsked = 0;
+  try { lastAsked = Number(localStorage.getItem(key)) || 0; } catch { /* ask */ }
+  if (libraryState()?.code) schedule(15_000);
+  else if (Date.now() - lastAsked > 3_600_000) {
+    try { localStorage.setItem(key, String(Date.now())); } catch { /* fine */ }
+    void refreshLibrary().then((st) => { if (st.code) schedule(15_000); }).catch(() => undefined);
+  }
+
   const look = () => {
     const live = getFollows().filter((f) => !f.ended);
     if (!live.length || document.visibilityState !== 'visible') return;
-    // A library followed in the last hour is likely still arriving: look every 2 minutes then.
-    const soon = live.some((f) => Date.now() - f.since < (Object.keys(f.seen).length ? 3600_000 : 86_400_000));
-    if (Date.now() - lastCheck < (soon ? 2 * 60_000 : CHECK)) return;
+    if (Date.now() - lastCheck < CHECK) return;
     lastCheck = Date.now();
     void checkFollows();
   };
-  window.setTimeout(look, 8000);
-  window.setInterval(look, 60_000);
-  document.addEventListener('visibilitychange', look);
-  // Anything changed while the app was closed goes out a little after it opens.
-  if (libraryState()?.code) schedule(60_000);
+  window.setTimeout(look, 4000);
+  window.setInterval(look, 15_000);
+  // Coming back to the app looks at once.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && Date.now() - lastCheck > 20_000) lastCheck = 0;
+    look();
+  });
 }
 
 // ---- a code in the address (leafpage.app/?code=…) ------------------------------

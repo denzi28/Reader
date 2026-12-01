@@ -393,13 +393,16 @@ A document (`ShareDocDialog`, from a card's share button, the phone's ⋮ sheet 
 "Send my notes and marks too" is on. It works for 7 days and holds up to 100 MB. A whole library can be shared too
 (Share → Share my library): one code, shown at once while the documents go up behind it, three at a time, those
 on the device before those that must first come down from Drive (the window can be closed; the list is sent again every
-8 documents or 20 seconds, so friends get them as they go). It is kept up to date as the owner works (`publishLibrary`, 3 minutes after the last
-change and at most every 15 minutes; only changed files and ink go up again), up to 1 GB (newest documents first;
+8 documents or 20 seconds, so friends get them as they go). It is kept up to date by itself (`sendSoon`: 20 seconds after the last change, at most a minute after the first while
+writing goes on, at most once a minute), from any of the owner's devices: what sync brings from their other devices goes
+out too, and a device asks the server once an hour whether the library is shared. Only changed files and ink go up again;
+up to 1 GB (newest documents first;
 documents kept only on the device and documents from followed libraries are left out).
 
 Whoever enters a code (the + sheet, Share → Enter a code, or a link `leafpage.app/?code=…`, which survives signing in)
 gets their own copies, with the same document ids. Ink is merged in (`mergeInk`, their own marks stay). A followed library
-is checked at start and every 15 minutes; new documents go into a folder named after the sharer, new ink is merged, and
+is checked at start, on coming back to the app and every 30 seconds while it is on screen (an unchanged list costs
+no work); what arrives shows at once, on the shelf and in an open reader, without a reload; new documents go into a folder named after the sharer, new ink is merged, and
 a file (a changed note, a PDF with an added page) is only replaced when it was not changed on this device. A document
 removed by the follower stays removed. What was taken from each followed library is kept per device in
 `reader.follows.<space>` (Drive then carries the documents to the person's other devices).
