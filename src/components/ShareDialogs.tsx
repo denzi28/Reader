@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { count, t } from '../lib/i18n';
 import {
-  checkFollows, cleanCode, fetchShare, follow, getFollows, libraryState, onShareChange, publishLibrary, receive, refreshLibrary,
+  checkFollows, cleanCode, libraryProgress, fetchShare, follow, getFollows, libraryState, onShareChange, publishLibrary, receive, refreshLibrary,
   rotateLibraryCode, shareDocs, showCode, sizeText, stopLibrary, unfollow, withPageNotes, LIBRARY_LIMIT,
   type Follow, type Manifest, type Progress,
 } from '../lib/share';
+import { ShareError } from '../lib/share';
 import { useSyncStatus } from '../lib/sync/useSync';
 import type { DocMeta } from '../lib/types';
 import { BookLoader } from './BookLoader';
@@ -19,15 +20,16 @@ const message = (err: unknown) => (err instanceof Error ? err.message : t('Somet
 /** The web address that opens a code in the app. */
 const linkFor = (code: string) => `${location.origin}/?code=${code}`;
 
-function Modal({ title, sub, onClose, busy, children, label }: { title: string; sub?: string; onClose: () => void; busy?: boolean; children: React.ReactNode; label: string }) {
+/** Always closable: whatever is being sent or brought in carries on behind it. */
+function Modal({ title, sub, onClose, children, label }: { title: string; sub?: string; onClose: () => void; children: React.ReactNode; label: string }) {
   useEffect(() => {
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', key);
     return () => window.removeEventListener('keydown', key);
-  }, [busy, onClose]);
+  }, [onClose]);
   return createPortal(
     <div className="tool-menu" role="dialog" aria-modal="true" aria-label={label}>
-      <div className="tool-menu-backdrop" onClick={busy ? undefined : onClose} />
+      <div className="tool-menu-backdrop" onClick={onClose} />
       <div className="tool-menu-sheet newnote share-sheet">
         <header className="tool-menu-head">
           <span className="tool-menu-spark"><ShareIcon /></span>
@@ -35,7 +37,7 @@ function Modal({ title, sub, onClose, busy, children, label }: { title: string; 
             <h2>{title}</h2>
             {sub && <p>{sub}</p>}
           </div>
-          <button className="icon-button" onClick={onClose} aria-label={t('Close')} disabled={busy}><CloseIcon /></button>
+          <button className="icon-button" onClick={onClose} aria-label={t('Close')}><CloseIcon /></button>
         </header>
         {children}
       </div>
@@ -119,7 +121,7 @@ export function ShareDocDialog({ doc, onClose }: { doc: DocMeta; onClose: () => 
   };
   const signedIn = sync.available && sync.connected;
   return (
-    <Modal title={t('Share with a code')} sub={doc.name} onClose={onClose} busy={busy} label={t('Share {name} with a code', { name: doc.name })}>
+    <Modal title={t('Share with a code')} sub={doc.name} onClose={onClose} label={t('Share {name} with a code', { name: doc.name })}>
       {!signedIn ? (
         <SignInFirst why={t('Sign in with Google to make a code. Whoever has the code can add this document to their own library.')} />
       ) : busy ? (
@@ -199,7 +201,7 @@ export function ReceiveDialog({ initial, onClose, onOpen }: { initial?: string; 
   const single = done && share && main.length === 1 ? main[0].id : null;
 
   return (
-    <Modal title={t('Enter a code')} sub={t('A document or a library someone shared with you')} onClose={onClose} busy={Boolean(busy)} label={t('Enter a code')}>
+    <Modal title={t('Enter a code')} sub={t('A document or a library someone shared with you')} onClose={onClose} label={t('Enter a code')}>
       {busy ? (
         <Busy text={busy} progress={progress} />
       ) : done && share ? (
@@ -269,7 +271,7 @@ export function ReceiveDialog({ initial, onClose, onOpen }: { initial?: string; 
 function useShareState() {
   const [, bump] = useState(0);
   useEffect(() => onShareChange(() => bump((n) => n + 1)), []);
-  return { lib: libraryState(), follows: getFollows() };
+  return { lib: libraryState(), follows: getFollows(), sending: libraryProgress() };
 }
 
 const ago = (time: number) => {
@@ -284,8 +286,9 @@ const ago = (time: number) => {
 /** Sharing the whole library, the libraries followed, and entering a code. */
 export function ShareCenter({ onClose, onEnterCode }: { onClose: () => void; onEnterCode: () => void }) {
   const sync = useSyncStatus();
-  const { lib, follows } = useShareState();
+  const { lib, follows, sending } = useShareState();
   const [busy, setBusy] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [looked, setLooked] = useState(false);
@@ -309,18 +312,26 @@ export function ShareCenter({ onClose, onEnterCode }: { onClose: () => void; onE
       setBusy(null);
     }
   };
+  /** Sending runs behind the page: the code shows at once and the window can be closed. */
+  const sendLibrary = () => {
+    setError(null);
+    if (!lib?.code) setStarting(true);
+    void publishLibrary()
+      .catch((err) => { if (!(err instanceof ShareError && err.code === 'stopped')) setError(message(err)); })
+      .finally(() => setStarting(false));
+  };
   const on = Boolean(lib?.code);
   const toggle = () => {
     if (on) {
       if (!window.confirm(t('Stop sharing your library? The code stops working and the copies on our server are deleted. People who followed keep what they already have.'))) return;
       void run(t('Stopping…'), stopLibrary);
     } else {
-      void run(t('Sending your library…'), () => publishLibrary(setProgress));
+      sendLibrary();
     }
   };
 
   return (
-    <Modal title={t('Share')} sub={t('Codes for documents and libraries')} onClose={onClose} busy={Boolean(busy)} label={t('Share')}>
+    <Modal title={t('Share')} sub={t('Codes for documents and libraries')} onClose={onClose} label={t('Share')}>
       {busy ? <Busy text={busy} progress={progress} /> : (
         <div className="share-center">
           <button className="download-option" onClick={onEnterCode}>
@@ -336,13 +347,14 @@ export function ShareCenter({ onClose, onEnterCode }: { onClose: () => void; onE
               <SignInFirst why={t('Sign in with Google to share your library with friends.')} />
             ) : (
               <>
-                <button className="me-row share-switch" role="switch" aria-checked={on} disabled={!looked} onClick={toggle}>
+                <button className="me-row share-switch" role="switch" aria-checked={on || starting} disabled={!looked || (starting && !on)} onClick={toggle}>
                   <span className="me-row-text">
                     <span className="me-row-title">{t('Share my library')}</span>
                     <span className="me-row-sub">{t('Friends with the code get what you add and write, as you go')}</span>
                   </span>
-                  <span className={`switch${on ? ' on' : ''}`} aria-hidden="true" />
+                  <span className={`switch${on || starting ? ' on' : ''}`} aria-hidden="true" />
                 </button>
+                {starting && !on && <Busy text={t('Making your code…')} progress={null} />}
                 {on && lib?.code && (
                   <>
                     <CodeCard
@@ -353,9 +365,17 @@ export function ShareCenter({ onClose, onEnterCode }: { onClose: () => void; onE
                         lib.updated ? t('sent {when}', { when: ago(lib.updated) }) : '',
                       ].filter(Boolean).join(' · ')}
                     />
+                    {sending && sending.total > 0 && (
+                      <div className="share-sending" role="status">
+                        <p><b>{t('Sending: {done} of {total}', { done: sending.done, total: count(sending.total, 'document', 'documents') })}</b></p>
+                        <div className="share-bar" aria-hidden="true"><i style={{ width: `${Math.round((sending.done / sending.total) * 100)}%` }} /></div>
+                        <p>{t('You can close this; sending carries on while Leafpage is open. Friends get each document as it arrives.')}</p>
+                        {sending.failed > 0 && <p className="share-warn">{t('{what} could not be sent; they will be tried again.', { what: count(sending.failed, 'document', 'documents') })}</p>}
+                      </div>
+                    )}
                     {Boolean(lib.skipped) && <p className="share-warn">{t('{what} did not fit in {max} and are not shared.', { what: count(lib.skipped!, 'document', 'documents'), max: size(LIBRARY_LIMIT) })}</p>}
                     <div className="share-links">
-                      <button onClick={() => void run(t('Sending your library…'), () => publishLibrary(setProgress))}><SyncIcon />{t('Send now')}</button>
+                      <button disabled={Boolean(sending)} onClick={sendLibrary}><SyncIcon />{t('Send now')}</button>
                       <button onClick={() => {
                         if (window.confirm(t('Make a new code? The old one stops working; people who followed it will need the new one.'))) void run(t('Making a new code…'), rotateLibraryCode);
                       }}>{t('New code')}</button>

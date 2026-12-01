@@ -506,4 +506,8 @@ export const trLibrary: Record<string, string> = {
   "{used} of {max}": "{used} / {max}",
   "{what} did not fit in {max} and are not shared.": "{what} {max} sınırına sığmadı ve paylaşılmıyor.",
   "“{name}” is not on this device yet.": "“{name}” henüz bu cihazda değil.",
+  "Making your code…": "Kodun hazırlanıyor…",
+  "Sending: {done} of {total}": "Gönderiliyor: {done} / {total}",
+  "You can close this; sending carries on while Leafpage is open. Friends get each document as it arrives.": "Bu pencereyi kapatabilirsin; Leafpage açık olduğu sürece gönderme sürer. Arkadaşların her belgeyi geldikçe alır.",
+  "{what} could not be sent; they will be tried again.": "{what} gönderilemedi; yeniden denenecek.",
 };

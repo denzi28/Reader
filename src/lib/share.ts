@@ -16,7 +16,7 @@ const API = '/api/auth/share';
 const MB = 1024 * 1024;
 /** 512 KB, 3.4 MB, 120 MB, 1 GB. */
 export const sizeText = (bytes: number) =>
-  bytes >= 1024 * MB ? `${+(bytes / (1024 * MB)).toFixed(1)} GB` : bytes < MB ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / MB).toFixed(bytes < 10 * MB ? 1 : 0)} MB`;
+  bytes >= 1024 * MB ? `${+(bytes / (1024 * MB)).toFixed(1)} GB` : bytes < MB ? `${bytes ? Math.max(1, Math.round(bytes / 1024)) : 0} KB` : `${(bytes / MB).toFixed(bytes < 10 * MB ? 1 : 0)} MB`;
 export const DOC_LIMIT = 100 * MB;
 export const LIBRARY_LIMIT = 1024 * MB;
 
@@ -182,13 +182,14 @@ export async function shareDocs(metas: DocMeta[], withNotes: boolean, onProgress
   const files = await Promise.all(list.map(fileOf));
   const total = files.reduce((n, f) => n + f.size, 0);
   if (total > DOC_LIMIT) throw new ShareError('too_big', explain('too_big', DOC_LIMIT));
-  let sent = 0;
-  const items: Omit<ShareItem, 'size'>[] = [];
-  for (let i = 0; i < list.length; i++) {
-    const meta = list[i];
-    const base = sent;
-    const url = await upload('d', meta.id.slice(0, 16), files[i], extOf(meta), (n) => onProgress?.({ done: base + n, total }));
-    sent += files[i].size;
+  // A few at a time; progress is what all of them have sent so far.
+  const loaded = list.map(() => 0);
+  const tell = () => onProgress?.({ done: loaded.reduce((a, b) => a + b, 0), total });
+  const items: Omit<ShareItem, 'size'>[] = new Array(list.length);
+  await pool(list.map((meta, i) => ({ meta, i })), 3, async ({ meta, i }) => {
+    const url = await upload('d', meta.id.slice(0, 16), files[i], extOf(meta), (n) => { loaded[i] = n; tell(); });
+    loaded[i] = files[i].size;
+    tell();
     const item: Omit<ShareItem, 'size'> = describe(meta, url, await fingerprint(meta));
     if (withNotes) {
       const log = await getInkLog(meta.id);
@@ -197,8 +198,8 @@ export async function shareDocs(metas: DocMeta[], withNotes: boolean, onProgress
         item.inkAt = (await getInkStamps([meta.id])).get(meta.id) ?? Date.now();
       }
     }
-    items.push(item);
-  }
+    items[i] = item;
+  });
   onProgress?.({ done: total, total });
   return post<{ code: string; expires: number }>('doc', { by: await myName(), items });
 }
@@ -285,11 +286,11 @@ export async function receive(m: Manifest, options: { folder?: string; follow?: 
   const items = [...m.items].sort((a, b) => Number(Boolean(a.attached)) - Number(Boolean(b.attached)));
   const total = items.reduce((n, i) => n + i.size + (i.inkSize ?? 0), 0);
   let done = 0;
-  for (const item of items) {
+  const one = async (item: ShareItem) => {
     const seen = follow?.seen[item.id];
     let local = await getMeta(item.id);
     let touched = false;
-    if (follow && seen && local?.deleted) { done += item.size + (item.inkSize ?? 0); continue; } // removed here: stays removed
+    if (follow && seen && local?.deleted) { done += item.size + (item.inkSize ?? 0); return; } // removed here: stays removed
     if (!local || local.deleted) {
       const blob = await download(item.file);
       await addReceived(item, blob, options.folder);
@@ -317,7 +318,10 @@ export async function receive(m: Manifest, options: { folder?: string; follow?: 
     onProgress?.({ done, total });
     if (follow && local) follow.seen[item.id] = { fp: item.fp, inkAt: item.inkAt ?? seen?.inkAt, local: await localFingerprint(local) };
     if (touched) out.ids.push(item.id);
-  }
+  };
+  // A few at a time: the documents, then the notes made for their pages.
+  await pool(items.filter((i) => !i.attached), 3, one);
+  await pool(items.filter((i) => i.attached), 3, one);
   // Send what arrived on to Drive (ink merged in doesn't announce itself).
   void import('./sync/engine').then(({ syncDoc }) => { for (const id of out.ids) void syncDoc(id); });
   requestPersistence();
@@ -461,14 +465,32 @@ export async function refreshLibrary() {
 }
 
 let publishing: Promise<LibraryState> | null = null;
+/** Bumped when sharing stops, so a send still running doesn't start it again. */
+let generation = 0;
+
+/** How far the library send running now has got (documents), or null when none is. */
+export interface SendProgress { done: number; total: number; failed: number }
+let sending: SendProgress | null = null;
+export const libraryProgress = () => sending;
+
+/** Runs `fn` over the list, a few at a time. */
+async function pool<T>(list: T[], n: number, fn: (x: T) => Promise<void>) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => {
+    while (next < list.length) await fn(list[next++]);
+  }));
+}
 
 /**
- * Sends the library as it is now: new and changed files go up, the list is
- * replaced. Starts sharing when it wasn't. Documents beyond the size limit
- * (oldest first) are left out.
+ * Sends the library as it is now: new and changed files go up (a few at a
+ * time, those already on this device first), the list is replaced. Starts
+ * sharing when it wasn't: the code comes at once, and the list is sent again
+ * every few documents, so friends get them as they go. Documents beyond the
+ * size limit (oldest first) are left out; one that can't be sent is skipped.
  */
-export function publishLibrary(onProgress?: (p: Progress) => void, options: { onlyIfChanged?: boolean } = {}) {
+export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
   return (publishing ??= (async () => {
+    const gen = generation;
     try {
       const before = new Map((libraryState()?.items ?? []).map((i) => [i.id, i]));
       const theirs = followedIds();
@@ -488,41 +510,78 @@ export function publishLibrary(onProgress?: (p: Progress) => void, options: { on
         room -= size + (prev?.inkSize ?? 0);
         chosen.push({ meta, fp, prev, inkAt: stamps.get(meta.id) ?? 0 });
       }
-      const same = chosen.length === before.size && chosen.every((c) => c.prev && c.prev.fp === c.fp && (c.prev.inkAt ?? 0) === c.inkAt && c.prev.name === c.meta.name);
+      const fresh = (c: (typeof chosen)[number]) => Boolean(c.prev && c.prev.fp === c.fp && (c.prev.inkAt ?? 0) === c.inkAt && c.prev.name === c.meta.name);
+      const same = chosen.length === before.size && chosen.every(fresh);
       if (options.onlyIfChanged && same) return libraryState()!;
-      const total = chosen.reduce((n, c) => n + (c.prev?.fp === c.fp ? 0 : c.meta.size), 0) || 1;
-      let sent = 0;
-      const items: ShareItem[] = [];
-      for (const c of chosen) {
-        const { meta, fp, prev, inkAt } = c;
-        let file = prev?.fp === fp ? prev.file : undefined;
-        let size = prev?.size ?? meta.size;
-        if (!file) {
-          const blob = await fileOf(meta);
-          const base = sent;
-          file = await upload('l', meta.id.slice(0, 16), blob, extOf(meta), (n) => onProgress?.({ done: base + n, total }));
-          size = blob.size;
-          sent += blob.size;
-        }
-        const item: ShareItem = { ...describe(meta, file, fp), size };
-        if (inkAt && prev?.ink && (prev.inkAt ?? 0) === inkAt) {
-          Object.assign(item, { ink: prev.ink, inkSize: prev.inkSize, inkAt });
-        } else if (inkAt) {
-          const log = await getInkLog(meta.id);
-          if (inkCount(log)) {
-            const body = new Blob([JSON.stringify(log)]);
-            Object.assign(item, { ink: await upload('l', `${meta.id.slice(0, 16)}-ink`, body, 'json'), inkSize: body.size, inkAt });
+
+      // Until a document is sent again, the list keeps what was sent of it before.
+      const items = new Map<string, ShareItem>();
+      for (const c of chosen) if (c.prev) items.set(c.meta.id, c.prev);
+      const by = await myName();
+      let state = libraryState();
+      let sends = 0;
+      const send = async () => {
+        if (gen !== generation) throw new ShareError('stopped', '');
+        sends++;
+        const list = chosen.flatMap((c) => items.get(c.meta.id) ?? []);
+        const res = await post<{ code: string; size: number; updated: number }>('library', { by, items: list });
+        if (gen !== generation) return; // stopped meanwhile
+        state = { code: res.code, items: list, updated: res.updated, size: res.size, skipped };
+        keepLibrary(state);
+      };
+      const work = chosen.filter((c) => !fresh(c));
+      // Starting: the code comes first, the documents after.
+      if (!state?.code) await send();
+      const quick = sends;
+      // What is on this device goes first; what has to come down from Drive after.
+      work.sort((a, b) => Number(Boolean(a.meta.cloudOnly)) - Number(Boolean(b.meta.cloudOnly)));
+      sending = { done: 0, total: work.length, failed: 0 };
+      changed();
+      let unsent = 0;
+      let lastSend = Date.now();
+      await pool(work, 3, async ({ meta, fp, prev, inkAt }) => {
+        if (gen !== generation) return;
+        try {
+          let file = prev?.fp === fp ? prev.file : undefined;
+          let size = prev?.fp === fp ? prev.size : meta.size;
+          if (!file) {
+            const blob = await fileOf(meta);
+            file = await upload('l', meta.id.slice(0, 16), blob, extOf(meta));
+            size = blob.size;
           }
+          const item: ShareItem = { ...describe(meta, file, fp), size };
+          if (inkAt && prev?.ink && (prev.inkAt ?? 0) === inkAt) {
+            Object.assign(item, { ink: prev.ink, inkSize: prev.inkSize, inkAt });
+          } else if (inkAt) {
+            const log = await getInkLog(meta.id);
+            if (inkCount(log)) {
+              const body = new Blob([JSON.stringify(log)]);
+              Object.assign(item, { ink: await upload('l', `${meta.id.slice(0, 16)}-ink`, body, 'json'), inkSize: body.size, inkAt });
+            }
+          }
+          items.set(meta.id, item);
+          unsent++;
+        } catch (err) {
+          if (err instanceof ShareError && (err.code === 'signed_out' || err.code === 'offline')) throw err;
+          sending!.failed++;
         }
-        items.push(item);
-      }
-      onProgress?.({ done: total, total });
-      const res = await post<{ code: string; size: number; updated: number }>('library', { by: await myName(), items });
-      const state: LibraryState = { code: res.code, items, updated: res.updated, size: res.size, skipped };
-      keepLibrary(state);
-      return state;
+        sending!.done++;
+        changed();
+        // Friends get the documents as they go: the list goes out every 8 documents or 20 seconds.
+        if (unsent >= 8 || (unsent && Date.now() - lastSend > 20_000)) {
+          unsent = 0;
+          lastSend = Date.now();
+          await send();
+        }
+      });
+      if (gen !== generation) return libraryState() ?? { code: null, items: [], updated: null };
+      if (unsent || sends === quick) await send();
+      if (sending?.failed) schedule(GAP); // the ones that failed get another go
+      return state!;
     } finally {
       publishing = null;
+      sending = null;
+      changed();
     }
   })());
 }
@@ -535,6 +594,7 @@ export async function rotateLibraryCode() {
 }
 
 export async function stopLibrary() {
+  generation++;
   await post('stop');
   keepLibrary(null);
 }
@@ -542,7 +602,7 @@ export async function stopLibrary() {
 // ---- keeping it all up to date in the background ------------------------------
 const QUIET = 3 * 60_000; // after the last change
 const GAP = 15 * 60_000; // between two sends
-const CHECK = 30 * 60_000; // between looks at followed libraries
+const CHECK = 15 * 60_000; // between looks at followed libraries
 let timer = 0;
 let lastSent = 0;
 let lastCheck = 0;
@@ -554,7 +614,7 @@ function schedule(delay: number) {
     if (!libraryState()?.code) return;
     if (navigator.onLine === false) return schedule(GAP);
     lastSent = Date.now();
-    void publishLibrary(undefined, { onlyIfChanged: true }).catch((err) => {
+    void publishLibrary({ onlyIfChanged: true }).catch((err) => {
       if (err instanceof ShareError && err.code === 'signed_out') return;
       schedule(GAP);
     });

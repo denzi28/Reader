@@ -41,6 +41,8 @@ Open question: whether the phone's Chrome version hands opened files to a Truste
 - Not limited per person: someone could fill the 1 GB store with many document codes. Add a cap per account if it happens.
 - Play Console: Data safety must say that files and docs (and the first name) are collected when the user shares, stored
   encrypted in transit, deletable (7 days / turning sharing off).
+- Stopping while the first send is running can leave up to 3 uploaded files in the store that nothing lists (no
+  clean-up job yet).
 - Book mode's menu has no "Share with a code" yet (the card's button works for books).
 
 ## Later
