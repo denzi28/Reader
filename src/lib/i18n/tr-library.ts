@@ -510,4 +510,5 @@ export const trLibrary: Record<string, string> = {
   "Sending: {done} of {total}": "Gönderiliyor: {done} / {total}",
   "You can close this; sending carries on while Leafpage is open. Friends get each document as it arrives.": "Bu pencereyi kapatabilirsin; Leafpage açık olduğu sürece gönderme sürer. Arkadaşların her belgeyi geldikçe alır.",
   "{what} could not be sent; they will be tried again.": "{what} gönderilemedi; yeniden denenecek.",
+  "You follow {name}. Nothing has arrived yet; the library may still be on its way. Documents will appear by themselves as they come.": "Artık takiptesin ({name}). Henüz bir şey gelmedi; kütüphane hâlâ gönderiliyor olabilir. Belgeler geldikçe kendiliğinden eklenecek.",
 };

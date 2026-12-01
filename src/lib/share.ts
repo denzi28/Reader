@@ -69,7 +69,8 @@ function explain(code: string, limit?: number) {
     case 'too_big': return t('That is more than {n}, the most one code can hold.', { n: sizeText(limit ?? DOC_LIMIT) });
     case 'not_sharing': return t('Your library is not being shared.');
     case 'offline': return t('You are offline. Try again when you are connected.');
-    default: return t('Sharing is not available right now. Try again in a little while.');
+    // The code helps when someone sends a screenshot.
+    default: return `${t('Sharing is not available right now. Try again in a little while.')} (${code})`;
   }
 }
 
@@ -201,22 +202,25 @@ export async function shareDocs(metas: DocMeta[], withNotes: boolean, onProgress
       }
     }
   }
-  const files = new Map<string, string>();
-  const inks = new Map<string, { ink: string; inkAt?: number }>();
+  const files = new Map<string, { url: string; size: number; sig?: string }>();
+  const inks = new Map<string, { ink: string; inkSize: number; inkSig?: string; inkAt?: number }>();
   if (texts.length) {
-    const urls = await sendTexts('d', texts);
-    at.forEach((x, i) => (x.what === 'file' ? files.set(x.meta.id, urls[i]) : inks.set(x.meta.id, { ink: urls[i], inkAt: x.inkAt })));
+    const sent = await sendTexts('d', texts);
+    at.forEach((x, i) => (x.what === 'file' ? files.set(x.meta.id, sent[i]) : inks.set(x.meta.id, { ink: sent[i].url, inkSize: sent[i].size, inkSig: sent[i].sig, inkAt: x.inkAt })));
   }
   done += 1;
   tell();
   // Then the files, a few at a time (from Drive by the server when they are there).
   const drive = list.some((m) => !files.has(m.id)) ? await driveCopies() : new Map();
   await pool(list.filter((m) => !files.has(m.id)), 3, async (meta) => {
-    files.set(meta.id, (await sendFile('d', meta, drive)).url);
+    files.set(meta.id, await sendFile('d', meta, drive));
     done++;
     tell();
   });
-  const items = await Promise.all(list.map(async (meta) => ({ ...describe(meta, files.get(meta.id)!, await fingerprint(meta)), ...inks.get(meta.id) })));
+  const items = await Promise.all(list.map(async (meta) => {
+    const f = files.get(meta.id)!;
+    return { ...describe(meta, f.url, await fingerprint(meta)), size: f.size, fileSig: f.sig, ...inks.get(meta.id) };
+  }));
   onProgress?.({ done: 1, total: 1 });
   return post<{ code: string; expires: number }>('doc', { by: await myName(), items });
 }
@@ -267,7 +271,7 @@ async function sendFile(prefix: 'd' | 'l', meta: DocMeta, drive: Map<string, { i
       const { getAccessToken } = await import('./sync/google');
       const token = await getAccessToken();
       if (token) {
-        return await call<{ url: string; size: number }>('copy', {
+        return await call<{ url: string; size: number; sig?: string }>('copy', {
           method: 'POST',
           headers: { 'X-Drive-Token': token },
           body: JSON.stringify({ prefix, drive: remote.id, name: meta.id.slice(0, 16), ext: extOf(meta) }),
@@ -279,27 +283,39 @@ async function sendFile(prefix: 'd' | 'l', meta: DocMeta, drive: Map<string, { i
     }
   }
   const blob = await fileOf(meta);
-  return { url: await upload(prefix, meta.id.slice(0, 16), blob, extOf(meta)), size: blob.size };
+  return { url: await upload(prefix, meta.id.slice(0, 16), blob, extOf(meta)), size: blob.size, sig: undefined as string | undefined };
 }
 
 interface TextFile { name: string; ext: 'json' | 'md'; text: string }
 /** Small files (ink, typed notes) go together, a few requests in all instead of two each. */
 async function sendTexts(prefix: 'd' | 'l', files: TextFile[]) {
-  const urls: string[] = new Array(files.length);
+  const out: { url: string; size: number; sig?: string }[] = new Array(files.length);
   const batches: number[][] = [];
   let batch: number[] = [];
   let bytes = 0;
+  // Kept well under the 4.5 MB a request may carry, counting what JSON adds.
+  const cost = (f: TextFile) => JSON.stringify(f.text).length + 80;
   files.forEach((f, i) => {
-    if (batch.length && (bytes + f.text.length > 3 * SMALL || batch.length >= 80)) { batches.push(batch); batch = []; bytes = 0; }
+    if (batch.length && (bytes + cost(f) > 2 * SMALL || batch.length >= 60)) { batches.push(batch); batch = []; bytes = 0; }
     batch.push(i);
-    bytes += f.text.length;
+    bytes += cost(f);
   });
   if (batch.length) batches.push(batch);
   await pool(batches, 2, async (b) => {
-    const res = await post<{ urls: string[] }>('text', { prefix, files: b.map((i) => files[i]) });
-    b.forEach((i, k) => { urls[i] = res.urls[k]; });
+    try {
+      const res = await post<{ urls: string[]; sizes: number[]; sigs: string[] }>('text', { prefix, files: b.map((i) => files[i]) });
+      b.forEach((i, k) => { out[i] = { url: res.urls[k], size: res.sizes?.[k] ?? 0, sig: res.sigs?.[k] }; });
+    } catch (err) {
+      if (err instanceof ShareError && (err.code === 'signed_out' || err.code === 'offline')) throw err;
+      // Sent one by one from here instead.
+      await pool(b, 3, async (i) => {
+        const f = files[i];
+        const blob = new Blob([f.text]);
+        out[i] = { url: await upload(prefix, f.name, blob, f.ext), size: blob.size };
+      });
+    }
   });
-  return urls;
+  return out;
 }
 
 /** A typed note small enough to go with the ink. */
@@ -482,7 +498,8 @@ export async function follow(m: Manifest, onProgress?: (p: Progress) => void) {
     list.push(f);
   }
   f.ended = false;
-  f.folder ??= await folderFor(m.by);
+  // The folder is made when the first document comes (a library still being sent may be empty).
+  if (m.items.length) f.folder ??= await folderFor(m.by);
   const result = await receive(m, { folder: f.folder, follow: f, onProgress });
   f.checkedAt = Date.now();
   f.by = m.by ?? f.by;
@@ -506,7 +523,7 @@ export function checkFollows(): Promise<number> {
         try {
           const m = await fetchShare(f.code);
           if (m.kind !== 'lib') continue;
-          f.folder ??= await folderFor(m.by);
+          if (m.items.length) f.folder ??= await folderFor(m.by);
           const r = await receive(m, { folder: f.folder, follow: f });
           n += r.added + r.updated;
           f.by = m.by ?? f.by;
@@ -624,8 +641,8 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
       changed();
 
       // What each document still needs: its file, its ink, or both.
-      const files = new Map<string, { file: string; size: number }>();
-      const inks = new Map<string, { ink?: string; inkSize?: number; inkAt?: number }>();
+      const files = new Map<string, { file: string; size: number; fileSig?: string }>();
+      const inks = new Map<string, { ink?: string; inkSize?: number; inkSig?: string; inkAt?: number }>();
       for (const c of work) {
         if (c.prev?.fp === c.fp) files.set(c.meta.id, { file: c.prev.file, size: c.prev.size });
         if (!c.inkAt) inks.set(c.meta.id, {});
@@ -638,7 +655,7 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
         const k = inks.get(c.meta.id);
         if (!f || !k || ready.has(c.meta.id)) return;
         ready.add(c.meta.id);
-        items.set(c.meta.id, { ...describe(c.meta, f.file, c.fp), size: f.size, ...k });
+        items.set(c.meta.id, { ...describe(c.meta, f.file, c.fp), size: f.size, ...(f.fileSig ? { fileSig: f.fileSig } : {}), ...k });
         sending!.done++;
         unsent++;
       };
@@ -660,10 +677,10 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
         }
       }
       if (texts.length) {
-        const urls = await sendTexts('l', texts);
+        const sent = await sendTexts('l', texts);
         targets.forEach(({ c, what }, i) => {
-          if (what === 'ink') inks.set(c.meta.id, { ink: urls[i], inkSize: texts[i].text.length, inkAt: c.inkAt });
-          else files.set(c.meta.id, { file: urls[i], size: new Blob([texts[i].text]).size });
+          if (what === 'ink') inks.set(c.meta.id, { ink: sent[i].url, inkSize: sent[i].size, inkSig: sent[i].sig, inkAt: c.inkAt });
+          else files.set(c.meta.id, { file: sent[i].url, size: sent[i].size, fileSig: sent[i].sig });
         });
       }
       work.forEach(finish);
@@ -680,7 +697,7 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
       await pool(rest, 4, async (c) => {
         if (gen !== generation) return;
         try {
-          files.set(c.meta.id, await sendFile('l', c.meta, drive).then((r) => ({ file: r.url, size: r.size })));
+          files.set(c.meta.id, await sendFile('l', c.meta, drive).then((r) => ({ file: r.url, size: r.size, fileSig: r.sig })));
           finish(c);
         } catch (err) {
           if (err instanceof ShareError && (err.code === 'signed_out' || err.code === 'offline')) throw err;
@@ -751,13 +768,16 @@ export function startSharing() {
     schedule(Math.max(QUIET, lastSent + GAP - Date.now()));
   });
   const look = () => {
-    if (document.visibilityState !== 'visible' || Date.now() - lastCheck < CHECK) return;
-    if (!getFollows().some((f) => !f.ended)) return;
+    const live = getFollows().filter((f) => !f.ended);
+    if (!live.length || document.visibilityState !== 'visible') return;
+    // A library followed in the last hour is likely still arriving: look every 2 minutes then.
+    const soon = live.some((f) => Date.now() - f.since < (Object.keys(f.seen).length ? 3600_000 : 86_400_000));
+    if (Date.now() - lastCheck < (soon ? 2 * 60_000 : CHECK)) return;
     lastCheck = Date.now();
     void checkFollows();
   };
   window.setTimeout(look, 8000);
-  window.setInterval(look, 5 * 60_000);
+  window.setInterval(look, 60_000);
   document.addEventListener('visibilitychange', look);
   // Anything changed while the app was closed goes out a little after it opens.
   if (libraryState()?.code) schedule(60_000);

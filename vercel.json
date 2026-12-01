@@ -68,5 +68,11 @@
     "api/share.ts": {
       "maxDuration": 60
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/api/auth/share/cleanup",
+      "schedule": "17 3 * * *"
+    }
+  ]
 }

@@ -209,7 +209,9 @@ export function ReceiveDialog({ initial, onClose, onOpen }: { initial?: string; 
           <span className="share-done-mark"><CheckIcon /></span>
           <p>
             {share.kind === 'lib'
-              ? t('You follow {name}. New documents and notes arrive by themselves.', { name: share.by ?? t('this library') })
+              ? done.added || done.updated
+                ? t('You follow {name}. New documents and notes arrive by themselves.', { name: share.by ?? t('this library') })
+                : t('You follow {name}. Nothing has arrived yet; the library may still be on its way. Documents will appear by themselves as they come.', { name: share.by ?? t('this library') })
               : done.added
                 ? t('Added to your library: {what}.', { what: count(done.added, 'document', 'documents') })
                 : t('You already had it; the notes were brought in.')}

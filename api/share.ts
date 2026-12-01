@@ -16,6 +16,7 @@
 //   POST /api/auth/share/library  → publishes the caller's library list; makes a code the first time
 //   POST /api/auth/share/rotate   → a new code for the library; the old one stops working
 //   POST /api/auth/share/stop     → stops sharing the library; its files are removed
+//   GET  /api/auth/share/cleanup  ← the daily cron: removes library files no list mentions
 //
 // Blob layout: d/… document-code files (deleted by Blob itself after 7 days),
 // l/… library files, s/<CODE>.json manifests, o/<owner>.json the owner's
@@ -23,7 +24,7 @@
 // The session cookie is read the same way as in auth.ts (keep the two in step).
 // /api/auth/share/:action is rewritten to this file in vercel.json.
 
-import { del, get, head, put } from '@vercel/blob';
+import { del, get, head, list, put } from '@vercel/blob';
 import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
 
 declare const process: { env: Record<string, string | undefined> };
@@ -64,6 +65,9 @@ export interface ShareItem {
   ink?: string;
   inkSize?: number;
   inkAt?: number;
+  /** Receipts for files this server stored itself (copy, text): their size, signed, so they needn't be looked up. Not kept. */
+  fileSig?: string;
+  inkSig?: string;
 }
 
 export interface Manifest {
@@ -86,6 +90,8 @@ export interface Store {
   /** Real size of an uploaded file, or null when it isn't there. */
   size(url: string): Promise<number | null>;
   remove(urlsOrPathnames: string[]): Promise<void>;
+  /** Every file under a folder, with when it was stored. */
+  listAll(prefix: string): Promise<{ url: string; pathname: string; uploadedAt: number }[]>;
   /** Stores a file under a new name next to `pathname`; returns its address. */
   putFile(pathname: string, body: ReadableStream<Uint8Array> | string, contentType: string, options: { ttlDays?: number; big?: boolean }): Promise<string>;
   uploadToken(request: Request, body: HandleUploadBody, check: (pathname: string, payload: string | null) => Promise<UploadRules>): Promise<unknown>;
@@ -136,6 +142,16 @@ const blobStore: Store = {
   },
   async remove(list) {
     if (list.length) await del(list, { token: BLOB_TOKEN }).catch(() => undefined);
+  },
+  async listAll(prefix) {
+    const out: { url: string; pathname: string; uploadedAt: number }[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await list({ prefix, cursor, limit: 1000, token: BLOB_TOKEN });
+      for (const b of page.blobs) out.push({ url: b.url, pathname: b.pathname, uploadedAt: new Date(b.uploadedAt).getTime() });
+      cursor = page.hasMore ? page.cursor : undefined;
+    } while (cursor);
+    return out;
   },
   async putFile(pathname, body, contentType, { ttlDays, big }) {
     const out = await put(pathname, body, {
@@ -231,6 +247,17 @@ async function ownerKey(uid: string) {
   return Array.from(mac.slice(0, 20), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+let receiptKeyPromise: Promise<CryptoKey> | null = null;
+/** A signature for a file this server stored, and its size: proof enough to skip asking the store. */
+async function receipt(url: string, size: number) {
+  receiptKeyPromise ??= (async () => {
+    const raw = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`reader-share-receipt:${CLIENT_SECRET}`));
+    return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  })();
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', await receiptKeyPromise, new TextEncoder().encode(`${url}|${size}`)));
+  return Array.from(mac.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 function newCode() {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
   return Array.from(bytes, (b) => ALPHABET[b % 32]).join('');
@@ -250,20 +277,15 @@ async function freshCode() {
   throw new Error('no_code');
 }
 
-/** The store's own host, so a manifest can only point at files uploaded here. */
-function storeHost() {
-  const id = BLOB_TOKEN.split('_')[3];
-  return id ? `${id.toLowerCase()}.public.blob.vercel-storage.com` : null;
-}
-
+/**
+ * Only addresses in Vercel Blob, under the right folder. Whether a file is really
+ * in this store is then proved by a receipt from this server or by asking the store.
+ */
 function fileOk(url: unknown, prefix: 'd' | 'l'): url is string {
   if (typeof url !== 'string' || url.length > 400) return false;
   try {
     const u = new URL(url);
-    const host = storeHost();
-    if (u.protocol !== 'https:') return false;
-    if (host ? u.hostname !== host : !u.hostname.endsWith('.public.blob.vercel-storage.com')) return false;
-    return u.pathname.startsWith(`/${prefix}/`);
+    return u.protocol === 'https:' && u.hostname.endsWith('.public.blob.vercel-storage.com') && u.pathname.startsWith(`/${prefix}/`);
   } catch {
     return false;
   }
@@ -280,6 +302,8 @@ function cleanItem(raw: unknown, prefix: 'd' | 'l'): ShareItem | null {
   const name = str(r.name, 300);
   if (!id || !/^[A-Za-z0-9_-]+$/.test(id) || !name || !fileOk(r.file, prefix)) return null;
   const item: ShareItem = { id, name, pages: Math.max(1, num(r.pages)), at: num(r.at), file: r.file, size: num(r.size) };
+  const fileSig = str(r.fileSig, 64);
+  if (fileSig) item.fileSig = fileSig;
   if (r.kind === 'epub' || r.kind === 'note') item.kind = r.kind;
   const fp = str(r.fp, 100);
   if (fp) item.fp = fp;
@@ -295,6 +319,8 @@ function cleanItem(raw: unknown, prefix: 'd' | 'l'): ShareItem | null {
     item.ink = r.ink;
     item.inkSize = num(r.inkSize);
     item.inkAt = num(r.inkAt);
+    const inkSig = str(r.inkSig, 64);
+    if (inkSig) item.inkSig = inkSig;
   }
   return item;
 }
@@ -326,24 +352,35 @@ function cleanItems(raw: unknown, prefix: 'd' | 'l') {
  * there is an error), reusing what an earlier manifest already measured.
  */
 async function measure(items: ShareItem[], known: Map<string, number>) {
-  let total = 0;
-  const jobs: Promise<void>[] = [];
+  // Sizes come from the earlier list, from this server's own receipts, or, for files
+  // the browser sent itself, from the store: a few lookups at a time, each tried twice.
+  const lookups: { url: string; set: (n: number) => void }[] = [];
   for (const item of items) {
-    const sizeOf = async (url: string) => {
+    const sizeOf = async (url: string, claimed: number, sig: string | undefined, set: (n: number) => void) => {
       const have = known.get(url);
-      if (have !== undefined) return have;
-      const size = await store.size(url);
-      if (size === null) throw new Error('missing_file');
-      return size;
+      if (have !== undefined) return set(have);
+      if (sig && sig === (await receipt(url, claimed))) return set(claimed);
+      lookups.push({ url, set });
     };
-    jobs.push(
-      (async () => {
-        item.size = await sizeOf(item.file);
-        if (item.ink) item.inkSize = await sizeOf(item.ink);
-      })(),
-    );
+    await sizeOf(item.file, item.size, item.fileSig, (n) => { item.size = n; });
+    if (item.ink) await sizeOf(item.ink, item.inkSize ?? 0, item.inkSig, (n) => { item.inkSize = n; });
+    delete item.fileSig;
+    delete item.inkSig;
   }
-  await Promise.all(jobs);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, lookups.length) }, async () => {
+    while (next < lookups.length) {
+      const { url, set } = lookups[next++];
+      let size = await store.size(url);
+      if (size === null) {
+        await new Promise((res) => setTimeout(res, 800));
+        size = await store.size(url);
+      }
+      if (size === null) throw new Error('missing_file');
+      set(size);
+    }
+  }));
+  let total = 0;
   for (const item of items) total += item.size + (item.inkSize ?? 0);
   return total;
 }
@@ -406,7 +443,10 @@ async function copy(request: Request) {
     return json({ error: 'bad_request' }, 400);
   }
   const res = await fetch(`https://www.googleapis.com/drive/v3/files/${b.drive}?alt=media`, { headers: { Authorization: `Bearer ${token}` } });
-  if (!res.ok || !res.body) return json({ error: 'drive', status: res.status }, 502);
+  if (!res.ok || !res.body) {
+    console.warn(`share/copy: Drive answered ${res.status}`);
+    return json({ error: 'drive', status: res.status }, 502);
+  }
   const size = Number(res.headers.get('content-length')) || 0;
   const limit = prefix === 'd' ? DOC_LIMIT : LIBRARY_LIMIT;
   if (size > limit) {
@@ -417,7 +457,7 @@ async function copy(request: Request) {
     ttlDays: prefix === 'd' ? DOC_DAYS + 1 : undefined,
     big: size > 30 * MB,
   });
-  return json({ url, size });
+  return json({ url, size, sig: await receipt(url, size) });
 }
 
 /** Small files (ink, typed notes) in one request instead of two each. */
@@ -440,7 +480,8 @@ async function texts(request: Request) {
       urls[i] = await store.putFile(`${prefix}/${f.name}.${f.ext}`, f.text!, TYPES[f.ext!], { ttlDays: prefix === 'd' ? DOC_DAYS + 1 : undefined });
     }
   }));
-  return json({ urls });
+  const sizes = files.map((f) => new TextEncoder().encode(f.text!).length);
+  return json({ urls, sizes, sigs: await Promise.all(urls.map((u, i) => receipt(u, sizes[i]))) });
 }
 
 async function shareDoc(request: Request) {
@@ -452,7 +493,8 @@ async function shareDoc(request: Request) {
   let total: number;
   try {
     total = await measure(items, new Map());
-  } catch {
+  } catch (err) {
+    console.warn('share: a listed file could not be measured:', err instanceof Error ? err.message : err);
     return json({ error: 'missing_file' }, 400);
   }
   if (total > DOC_LIMIT) {
@@ -499,7 +541,8 @@ async function publishLibrary(request: Request) {
   let total: number;
   try {
     total = await measure(items, known);
-  } catch {
+  } catch (err) {
+    console.warn('share: a listed file could not be measured:', err instanceof Error ? err.message : err);
     return json({ error: 'missing_file' }, 400);
   }
   if (total > LIBRARY_LIMIT) {
@@ -544,6 +587,29 @@ async function stop(request: Request) {
   return json({ ok: true });
 }
 
+/**
+ * Once a day (vercel.json crons): removes library files that no list mentions,
+ * left by a send that stopped half-way. Files younger than 6 hours are left alone,
+ * as a send may still be on its way. Document-code files expire by themselves.
+ */
+async function cleanup(request: Request) {
+  const secret = process.env.CRON_SECRET;
+  const auth = request.headers.get('authorization') ?? '';
+  if (secret ? auth !== `Bearer ${secret}` : !/vercel-cron/i.test(request.headers.get('user-agent') ?? '')) {
+    return json({ error: 'forbidden' }, 403);
+  }
+  const listed = new Set<string>();
+  for (const m of await store.listAll('s/')) {
+    const code = cleanCode(m.pathname.slice(2, -5));
+    const manifest = code ? await readManifest(code) : null;
+    for (const u of filesOf(manifest)) listed.add(u);
+  }
+  const old = Date.now() - 6 * 3600_000;
+  const orphans = (await store.listAll('l/')).filter((b) => b.uploadedAt < old && !listed.has(b.url)).map((b) => b.url);
+  await store.remove(orphans);
+  return json({ removed: orphans.length });
+}
+
 const action = (request: Request) => new URL(request.url).searchParams.get('action');
 const ready = () => Boolean(BLOB_TOKEN && CLIENT_SECRET) || store !== blobStore;
 
@@ -552,14 +618,15 @@ export async function GET(request: Request): Promise<Response> {
   const a = action(request);
   if (a === 'get') return getShare(request);
   if (a === 'library') return myLibrary(request);
+  if (a === 'cleanup') return cleanup(request);
   return json({ error: 'not_found' }, 404);
 }
 
 export async function POST(request: Request): Promise<Response> {
   if (!ready()) return json({ error: 'not_configured' }, 501);
   if (!sameOrigin(request)) return json({ error: 'forbidden' }, 403);
+  const a = action(request);
   try {
-    const a = action(request);
     if (a === 'upload') return await upload(request);
     if (a === 'copy') return await copy(request);
     if (a === 'text') return await texts(request);
@@ -568,7 +635,9 @@ export async function POST(request: Request): Promise<Response> {
     if (a === 'rotate') return await rotate(request);
     if (a === 'stop') return await stop(request);
     return json({ error: 'not_found' }, 404);
-  } catch {
-    return json({ error: 'unavailable' }, 503);
+  } catch (err) {
+    // Kept in the function's logs (no document contents, only what went wrong).
+    console.error(`share/${a} failed:`, err instanceof Error ? `${err.name}: ${err.message}` : err);
+    return json({ error: 'unavailable', detail: err instanceof Error ? err.name : 'error' }, 503);
   }
 }
