@@ -17,10 +17,10 @@ import { TOOLS, type ToolId } from './toolList';
 import { Cover } from './Cover';
 import { ToolArt } from './ToolArt';
 
-export type PhoneTab = 'shelf' | 'notes' | 'tools' | 'me';
+export type PhoneTab = 'shelf' | 'notes' | 'tools' | 'share' | 'me';
 
-/** The bar at the bottom of the phone's library: four places and the plus in the middle. */
-export function PhoneNav({ tab, onTab, onAdd }: { tab: PhoneTab; onTab: (t: PhoneTab) => void; onAdd: () => void }) {
+/** The bar at the bottom of the phone's library: four places and the plus in the middle (the PDF tools are in the plus, and on Me). */
+export function PhoneNav({ tab, onTab, onAdd, news }: { tab: PhoneTab; onTab: (t: PhoneTab) => void; onAdd: () => void; news?: boolean }) {
   const sync = useSyncStatus();
   const bar = useRef<HTMLElement>(null);
   useLiquidBar(bar, '.pn-item', tab);
@@ -28,7 +28,11 @@ export function PhoneNav({ tab, onTab, onAdd }: { tab: PhoneTab; onTab: (t: Phon
   const attention = sync.connected && (sync.state === 'reauth' || sync.state === 'error');
   const item = (id: PhoneTab, label: string, icon: React.ReactNode) => (
     <button key={id} className={`pn-item${tab === id ? ' on' : ''}`} onClick={() => onTab(id)} aria-current={tab === id ? 'page' : undefined}>
-      <span className="pn-pill">{icon}{id === 'me' && attention && <i className="pn-dot" aria-label={t('Sync needs attention')} />}</span>
+      <span className="pn-pill">
+        {icon}
+        {id === 'me' && attention && <i className="pn-dot" aria-label={t('Sync needs attention')} />}
+        {id === 'share' && news && tab !== 'share' && <i className="pn-dot" aria-label={t('Something new')} />}
+      </span>
       {label}
     </button>
   );
@@ -38,7 +42,7 @@ export function PhoneNav({ tab, onTab, onAdd }: { tab: PhoneTab; onTab: (t: Phon
       {item('shelf', t('Library'), <BooksIcon />)}
       {item('notes', t('Notes'), <MarkIcon />)}
       <button className="pn-plus" onClick={onAdd} aria-label={t('Add')} aria-haspopup="dialog"><PlusIcon /></button>
-      {item('tools', t('Tools'), <ToolsIcon />)}
+      {item('share', t('Sharing'), <ShareIcon />)}
       {item('me', t('Me'), <UserIcon />)}
     </nav>,
     document.body,
@@ -79,13 +83,14 @@ function Row({ icon, title, sub, onClick, danger, label }: { icon: React.ReactNo
 }
 
 /** What the plus adds: files, a note, a folder. */
-export function AddSheet({ onFiles, onNote, onFolder, onCode, onClose }: { onFiles: () => void; onNote: () => void; onFolder?: () => void; onCode?: () => void; onClose: () => void }) {
+export function AddSheet({ onFiles, onNote, onFolder, onCode, onTools, onClose }: { onFiles: () => void; onNote: () => void; onFolder?: () => void; onCode?: () => void; onTools?: () => void; onClose: () => void }) {
   return (
     <Sheet title={t('Add something')} onClose={onClose} label={t('Add something')}>
       <Row icon={<UploadIcon />} title={t('Add files')} sub={t('PDF, Office files, text, pictures')} onClick={onFiles} />
       <Row icon={<PencilIcon />} title={t('New note')} sub={t('Blank, lined, squared or dotted paper')} onClick={onNote} label={t('New note')} />
       {onFolder && <Row icon={<FolderPlusIcon />} title={t('New folder')} sub={t('Group notes by course or client')} onClick={onFolder} />}
       {onCode && <Row icon={<CodeIcon />} title={t('Enter a code')} sub={t('A document or library a friend shared')} onClick={onCode} />}
+      {onTools && <Row icon={<ToolsIcon />} title={t('PDF tools')} sub={t('Merge, split, crop, reorder pages')} onClick={onTools} />}
     </Sheet>
   );
 }
@@ -256,7 +261,7 @@ function PhoneTools({ docs, onPick }: { docs: DocMeta[]; onPick: (id: ToolId, st
 }
 
 /** Account, night paper, installing the app, and the small print. */
-export function MePage({ dark, onTheme, docCount, onTour }: { dark: boolean; onTheme: () => void; docCount: number; onTour?: () => void }) {
+export function MePage({ dark, onTheme, docCount, onTour, onTools }: { dark: boolean; onTheme: () => void; docCount: number; onTour?: () => void; onTools?: () => void }) {
   const [touch, setTouch] = useState(hapticsOn);
   const fast = useFast();
   return (
@@ -291,11 +296,13 @@ export function MePage({ dark, onTheme, docCount, onTour }: { dark: boolean; onT
             <span className={`switch${touch ? ' on' : ''}`} aria-hidden="true" />
           </button>
         )}
-        <button className="me-row" onClick={() => window.dispatchEvent(new CustomEvent('leafpage:share', { detail: 'center' }))}>
-          <span className="me-row-icon"><ShareIcon /></span>
-          <span className="me-row-text"><span className="me-row-title">{t('Share')}</span><span className="me-row-sub">{t('Your library with friends, or a code from someone')}</span></span>
-          <span className="sheet-row-go" aria-hidden="true"><ChevronIcon /></span>
-        </button>
+        {onTools && (
+          <button className="me-row" onClick={onTools}>
+            <span className="me-row-icon"><ToolsIcon /></span>
+            <span className="me-row-text"><span className="me-row-title">{t('PDF tools')}</span><span className="me-row-sub">{t('Merge, split, crop, reorder pages')}</span></span>
+            <span className="sheet-row-go" aria-hidden="true"><ChevronIcon /></span>
+          </button>
+        )}
         {onTour && (
           <button className="me-row" onClick={onTour}>
             <span className="me-row-icon"><SparkIcon /></span>

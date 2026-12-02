@@ -5,6 +5,7 @@ import { Wordmark } from './Wordmark';
 import { InkArt, PhoneMirror, PrivacyArt, SyncArt } from './landing/Art';
 import { delay, PenScene } from './landing/PenScene';
 import { ToolChips } from './landing/ToolChips';
+import { ShareBand } from './landing/ShareBand';
 import type { ToolId } from './toolList';
 import { GoogleButton, LangButton } from './SyncControl';
 
@@ -86,6 +87,7 @@ export function Welcome({ onTools, dark, onTheme }: Props) {
       </header>
 
       <main>
+        <ShareBand cta={<SignIn label={t('Start with Google')} onError={setError} />} />
         <section className="hero">
           <div className="hero-text">
             <p className="eyebrow reveal" style={delay(0.2)}>{t('A reader that feels like paper')}</p>

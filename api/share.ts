@@ -25,6 +25,8 @@
 //   POST /api/auth/share/settings → { collab } turns "both ways" on or off for the caller's library
 //   POST /api/auth/share/contribute → a follower sends their ink on a both-ways library's documents
 //   GET  /api/auth/share/contribs → the owner's view of what followers sent (signed addresses)
+//   POST /api/auth/share/follow   → counts the caller among a library's followers (f/<CODE>/<key>.json, no names)
+//   POST /api/auth/share/unfollow → stops counting them
 //   GET  /api/auth/share/r2check  → tries every R2 step once (sets the bucket's CORS and clean-up rules)
 //
 // Layout: d/… document-code files (deleted by the store itself after 7-8 days),
@@ -715,7 +717,8 @@ async function myLibrary(request: Request) {
   if (!uid) return json({ error: 'signed_out' }, 401);
   const code = await libraryCode(await ownerKey(uid));
   const m = code ? await readManifest(code) : null;
-  return json({ code: m ? code : null, items: m?.items ?? [], updated: m?.updated ?? null, limit: LIBRARY_LIMIT, store: store.kind, collab: Boolean(m?.collab) });
+  const followers = m && code ? (await store.listAll(`f/${code}/`).catch(() => [])).length : 0;
+  return json({ code: m ? code : null, items: m?.items ?? [], updated: m?.updated ?? null, limit: LIBRARY_LIMIT, store: store.kind, collab: Boolean(m?.collab), followers });
 }
 
 async function publishLibrary(request: Request) {
@@ -767,7 +770,9 @@ async function rotate(request: Request) {
   const code = await freshCode();
   await store.write(`s/${code}.json`, { ...m, updated: Date.now() });
   await store.write(`o/${owner}.json`, { code });
-  await store.remove([`s/${old}.json`]);
+  // The old code's followers and what they sent back go with it.
+  const gone = [...(await store.listAll(`c/${old}/`)), ...(await store.listAll(`f/${old}/`))].map((b) => b.url);
+  await store.remove([`s/${old}.json`, ...gone]);
   return json({ code });
 }
 
@@ -777,7 +782,7 @@ async function stop(request: Request) {
   const owner = await ownerKey(uid);
   const code = await libraryCode(owner);
   const m = code ? await readManifest(code) : null;
-  const sentBack = code ? (await store.listAll(`c/${code}/`)).map((b) => b.url) : [];
+  const sentBack = code ? [...(await store.listAll(`c/${code}/`)), ...(await store.listAll(`f/${code}/`))].map((b) => b.url) : [];
   await store.remove([...filesOf(m), ...sentBack, ...(code ? [`s/${code}.json`] : []), `o/${owner}.json`]);
   return json({ ok: true });
 }
@@ -795,6 +800,24 @@ async function settings(request: Request) {
   m.updated = Date.now();
   await store.write(`s/${code}.json`, m);
   return json({ collab: Boolean(m.collab), updated: m.updated });
+}
+
+/** Counts (or stops counting) the caller as following a library: a marker per person, no names. */
+async function followMark(request: Request, on: boolean) {
+  const uid = await signedIn(request);
+  if (!uid) return json({ error: 'signed_out' }, 401);
+  const b = (await request.json().catch(() => ({}))) as { code?: string };
+  const code = cleanCode(b.code);
+  if (!code) return json({ error: 'bad_request' }, 400);
+  const path = `f/${code}/${await ownerKey(uid)}.json`;
+  if (!on) {
+    await store.remove([path]);
+    return json({ ok: true });
+  }
+  const m = await readManifest(code, true);
+  if (!m || m.kind !== 'lib') return json({ error: 'not_found' }, 404);
+  if (!(await store.exists(path))) await store.write(path, { at: Date.now() });
+  return json({ ok: true });
 }
 
 /** A follower of a both-ways library sends their ink on its documents (the whole log per document). */
@@ -872,7 +895,7 @@ async function cleanup(request: Request) {
   await store.remove(expired);
   // What followers sent back to libraries no longer shared (stopped, or a new code).
   const live = new Set((await store.listAll('s/')).map((b) => b.pathname));
-  const stale = (await store.listAll('c/')).filter((b) => !live.has(`s/${b.pathname.split('/')[1]}.json`)).map((b) => b.url);
+  const stale = [...(await store.listAll('c/')), ...(await store.listAll('f/'))].filter((b) => !live.has(`s/${b.pathname.split('/')[1]}.json`)).map((b) => b.url);
   await store.remove(stale);
   const old = Date.now() - 6 * 3600_000;
   const orphans = (await store.listAll('l/')).filter((b) => b.uploadedAt < old && !listed.has(b.url)).map((b) => b.url);
@@ -949,6 +972,8 @@ export async function POST(request: Request): Promise<Response> {
     if (a === 'stop') return await stop(request);
     if (a === 'settings') return await settings(request);
     if (a === 'contribute') return await contribute(request);
+    if (a === 'follow') return await followMark(request, true);
+    if (a === 'unfollow') return await followMark(request, false);
     return json({ error: 'not_found' }, 404);
   } catch (err) {
     // Kept in the function's logs (no document contents, only what went wrong).

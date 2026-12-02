@@ -19,6 +19,7 @@ import {
 import { AddSheet, BookSheet, MePage, PhoneNav, type PhoneTab, ToolsPage } from './PhoneParts';
 import { TopBar } from './TopBar';
 import { FastTip } from './FastTip';
+import { WhatsNew, whatsNewSeen } from './WhatsNew';
 import { IncomingFiles } from './IncomingFiles';
 import { Intro, introSeen, markIntroSeen } from './Intro';
 import { Wordmark } from './Wordmark';
@@ -27,8 +28,9 @@ import { usePhone } from '../lib/usePhone';
 import { Cover } from './Cover';
 import type { NoteKind, NotebookSpec } from '../lib/notebookSpec';
 import { DownloadDialog } from './DownloadDialog';
-import { ReceiveDialog, ShareCenter, ShareDocDialog } from './ShareDialogs';
-import { followedFolder, followedFrom, startSharing, takePendingCode } from '../lib/share';
+import { ReceiveDialog, ShareDocDialog } from './ShareDialogs';
+import { SharePage, useShareState } from './SharePage';
+import { followedFolder, followedFrom, shareNews, startSharing, takePendingCode } from '../lib/share';
 import { NewNote } from './NewNote';
 import type { ToolId } from './toolList';
 
@@ -298,13 +300,13 @@ export function Library(props: Props) {
   const [sharing, setSharing] = useState<DocMeta | null>(null);
   // A code to look up (from the address, or typed), and the sharing page.
   const [receiving, setReceiving] = useState<string | null>(takePendingCode);
-  const [shareCenter, setShareCenter] = useState(false);
+  useShareState(); // the Share tab's dot follows what arrives
   useEffect(() => {
     startSharing();
     const show = (e: Event) => {
       const what = (e as CustomEvent<string>).detail;
       if (what === 'receive') setReceiving('');
-      else setShareCenter(true);
+      else { onFolder(null); setTab('share'); window.scrollTo(0, 0); }
     };
     window.addEventListener('leafpage:share', show);
     return () => window.removeEventListener('leafpage:share', show);
@@ -441,7 +443,8 @@ export function Library(props: Props) {
   const onNotes = !current && page === 'notes';
   const onTools = !current && page === 'tools';
   const onMe = !current && page === 'me';
-  const searching = !current && !onNotes && !onTools && !onMe && terms.length > 0; // the search box is on the main shelf
+  const onShare = !current && page === 'share';
+  const searching = !current && !onNotes && !onTools && !onMe && !onShare && terms.length > 0; // the search box is on the main shelf
   const docHits = searching
     ? (docs ?? []).flatMap((d) => {
       const name = matchRanges(d.name, terms);
@@ -527,7 +530,7 @@ export function Library(props: Props) {
   });
 
   // The document opened most recently, ready to pick up again.
-  const resume = !current && !searching && !onNotes && !onTools && !onMe ? docs?.[0] : undefined;
+  const resume = !current && !searching && !onNotes && !onTools && !onMe && !onShare ? docs?.[0] : undefined;
 
   // Files dragged in from outside can be dropped anywhere on the page.
   const dragDepth = useRef(0);
@@ -727,8 +730,8 @@ export function Library(props: Props) {
     <>
       {phone ? (
         <header className="library-head phone-head">
-          <h1 className="brand">{onTools ? t('Tools') : onMe ? t('Me') : <Wordmark />}</h1>
-          {!onTools && !onMe && !onNotes && !current && docs && docs.length > 0 && (
+          <h1 className="brand">{onTools ? t('Tools') : onMe ? t('Me') : onShare ? t('Sharing') : <Wordmark />}</h1>
+          {!onTools && !onMe && !onShare && !onNotes && !current && docs && docs.length > 0 && (
             <button className="icon-button" aria-label={t('Search')} aria-pressed={searchOpen || Boolean(query)} onClick={() => { if (query) setQuery(''); setSearchOpen((v) => !v); }}>
               <SearchIcon />
             </button>
@@ -837,7 +840,7 @@ export function Library(props: Props) {
             )}
           </div>
         </nav>
-      ) : phone && docs && docs.length > 0 && !onNotes && !onTools && !onMe && (searchOpen || query) && (
+      ) : phone && docs && docs.length > 0 && !onNotes && !onTools && !onMe && !onShare && (searchOpen || query) && (
         <div className="shelf-bar">
           <div className={`search${query ? ' active' : ''}`} role="search">
             <SearchIcon />
@@ -935,7 +938,15 @@ export function Library(props: Props) {
 
       {!phone && (onTools || onNotes) && <h2 className="page-title">{onTools ? t('PDF tools') : t('Notes')}</h2>}
       {onTools && <ToolsPage phone={phone} docs={docs ?? []} onPick={pickFromTools} />}
-      {onMe && <MePage dark={dark} onTheme={onTheme} onTour={() => setIntro(true)} docCount={(docs ?? []).filter((d) => !d.attached).length} />}
+      {onShare && (
+        <SharePage
+          phone={phone}
+          docs={docs ?? []}
+          onEnterCode={() => setReceiving('')}
+          onOpenFolder={(id) => { setTab('shelf'); onFolder(id); window.scrollTo(0, 0); }}
+        />
+      )}
+      {onMe && <MePage dark={dark} onTheme={onTheme} onTour={() => setIntro(true)} onTools={() => { setTab('tools'); window.scrollTo(0, 0); }} docCount={(docs ?? []).filter((d) => !d.attached).length} />}
 
       {resume && (
         <button
@@ -998,7 +1009,7 @@ export function Library(props: Props) {
         </Suspense>
       )}
 
-      {!searching && !onNotes && !onTools && !onMe && (
+      {!searching && !onNotes && !onTools && !onMe && !onShare && (
         <>
           {docs?.length === 0 && (
             // An empty library gets a big, friendly place to start.
@@ -1086,11 +1097,11 @@ export function Library(props: Props) {
 
       {downloading && <DownloadDialog doc={downloading} onClose={() => setDownloading(null)} />}
       {sharing && <ShareDocDialog doc={sharing} onClose={() => setSharing(null)} />}
-      {shareCenter && <ShareCenter onClose={() => setShareCenter(false)} onEnterCode={() => { setShareCenter(false); setReceiving(''); }} />}
       {receiving !== null && <ReceiveDialog initial={receiving || undefined} onClose={() => { setReceiving(null); void refresh(); }} onOpen={(id) => onOpen(id)} />}
       {intro && <Intro onClose={() => setIntro(false)} />}
       {!intro && <IncomingFiles onImport={onImport} />}
-      {!intro && introSeen() && <FastTip onShow={() => { if (phone) setTab('me'); else window.dispatchEvent(new Event('leafpage:account')); }} />}
+      {!intro && introSeen() && receiving === null && <WhatsNew onShow={() => { if (current) onFolder(null); setTab('share'); window.scrollTo(0, 0); }} />}
+      {!intro && introSeen() && whatsNewSeen() && <FastTip onShow={() => { if (phone) setTab('me'); else window.dispatchEvent(new Event('leafpage:account')); }} />}
       {newNote && <NewNote busy={makingNote} error={noteError} onCreate={(spec, kind) => void createNote(spec, kind)} onClose={() => setNewNote(false)} />}
       {tool && (
         <Suspense fallback={<div className="workspace"><div className="tool-backdrop" /><div className="tool-sheet"><div className="note-loading" /></div></div>}>
@@ -1126,6 +1137,7 @@ export function Library(props: Props) {
           onFiles={() => { setAddOpen(false); input.current?.click(); }}
           onNote={() => { setAddOpen(false); setNoteError(null); setNewNote(true); }}
           onCode={() => { setAddOpen(false); setReceiving(''); }}
+          onTools={() => { setAddOpen(false); if (current) onFolder(null); setTab('tools'); window.scrollTo(0, 0); }}
           onFolder={current ? undefined : () => { setAddOpen(false); setTab('shelf'); setCreating(true); }}
         />
       )}
@@ -1148,6 +1160,7 @@ export function Library(props: Props) {
       {phone && (
         <PhoneNav
           tab={page}
+          news={shareNews()}
           onAdd={() => setAddOpen(true)}
           onTab={(next) => { if (current) onFolder(null); setQuery(''); setSearchOpen(false); setCreating(false); setTab(next); window.scrollTo(0, 0); }}
         />
@@ -1183,7 +1196,8 @@ export function Library(props: Props) {
       {phone ? content : (
         <div className="lib-shell">
       <TopBar
-        tab={page === 'notes' ? 'notes' : page === 'tools' ? 'tools' : 'shelf'}
+        tab={page === 'notes' ? 'notes' : page === 'tools' ? 'tools' : page === 'share' ? 'share' : 'shelf'}
+        news={shareNews()}
         onTab={(next) => { if (current) onFolder(null); setQuery(''); setCreating(false); setTab(next); }}
         search={(
           <div className={`search top-search${query ? ' active' : ''}`} role="search">

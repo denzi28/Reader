@@ -244,7 +244,9 @@ export async function shareDocs(metas: DocMeta[], withNotes: boolean, onProgress
     return { ...describe(meta, f.url, await fingerprint(meta)), size: f.size, fileSig: f.sig, ...inks.get(meta.id) };
   }));
   onProgress?.({ done: 1, total: 1 });
-  return post<{ code: string; expires: number }>('doc', { by: await myName(), items });
+  const res = await post<{ code: string; expires: number }>('doc', { by: await myName(), items });
+  rememberCode({ code: res.code, name: metas[0]?.name ?? '', expires: res.expires, at: Date.now() });
+  return res;
 }
 
 function describe(meta: DocMeta, file: string, fp: string): Omit<ShareItem, 'size'> {
@@ -367,6 +369,10 @@ export interface Follow {
   collab?: boolean;
   /** Per document: the ink stamp last sent back. */
   sent?: Record<string, number>;
+  /** What arrived since the reader last looked at this library: new documents, documents with new notes. */
+  unseen?: { docs: number; notes: number };
+  /** Counted among the owner's followers (by the server, without names). */
+  registered?: boolean;
 }
 
 const followsKey = () => `reader.follows.${currentSpace()}`;
@@ -403,7 +409,7 @@ async function localFingerprint(meta: DocMeta) {
   return fingerprint(meta);
 }
 
-interface ReceiveResult { added: number; updated: number; ids: string[] }
+interface ReceiveResult { added: number; updated: number; ids: string[]; addedIds: string[]; inkIds: string[] }
 
 /**
  * Brings what a code holds into this library as the reader's own copies.
@@ -412,7 +418,7 @@ interface ReceiveResult { added: number; updated: number; ids: string[] }
  */
 export async function receive(m: Manifest, options: { folder?: string; follow?: Follow; onProgress?: (p: Progress) => void } = {}): Promise<ReceiveResult> {
   const { follow, onProgress } = options;
-  const out: ReceiveResult = { added: 0, updated: 0, ids: [] };
+  const out: ReceiveResult = { added: 0, updated: 0, ids: [], addedIds: [], inkIds: [] };
   const inked: string[] = [];
   // Documents first, so the notes made for their pages find them.
   const items = [...m.items].sort((a, b) => Number(Boolean(a.attached)) - Number(Boolean(b.attached)));
@@ -428,6 +434,7 @@ export async function receive(m: Manifest, options: { folder?: string; follow?: 
       await addReceived(item, blob, options.folder);
       local = await getMeta(item.id);
       out.added++;
+      out.addedIds.push(item.id);
       touched = true;
     } else if (follow && seen && item.fp && item.fp !== seen.fp && (await localFingerprint(local)) === seen.local) {
       // Changed there, untouched here: take the new version.
@@ -445,6 +452,7 @@ export async function receive(m: Manifest, options: { folder?: string; follow?: 
         if (!touched) out.updated++;
         touched = true;
         inked.push(item.id);
+        out.inkIds.push(item.id);
       }
     }
     done += item.inkSize ?? 0;
@@ -538,7 +546,10 @@ export async function follow(m: Manifest, onProgress?: (p: Progress) => void) {
   f.updated = m.updated;
   f.checkedAt = Date.now();
   f.by = m.by ?? f.by;
+  f.registered = true;
   putFollows(list);
+  void registerFollow(f.code);
+  logShare({ at: Date.now(), who: m.by, kind: 'followed', docs: [], incoming: false });
   return result;
 }
 
@@ -554,6 +565,69 @@ export function followedFolder(folder: string): Follow | null {
 
 export function unfollow(code: string) {
   putFollows(getFollows().filter((f) => f.code !== code));
+  void post('unfollow', { code }).catch(() => undefined);
+}
+
+/** Counts this person among the owner's followers (the server keeps no names). */
+async function registerFollow(code: string) {
+  await post('follow', { code }).catch(() => undefined);
+}
+
+// ---- what happened: a short log for the Share page, and "new" marks ------------
+export interface ShareEvent {
+  at: number;
+  /** Who it was about: the person followed, or the follower who sent notes. */
+  who?: string;
+  kind: 'added' | 'notes' | 'sentBack' | 'tookIn' | 'followed';
+  /** Names of the documents. */
+  docs: string[];
+  /** Something that came in (marks the Share tab), rather than something done here. */
+  incoming: boolean;
+}
+const logKey = () => `reader.sharelog.${currentSpace()}`;
+const seenKey = () => `reader.sharelog.seen.${currentSpace()}`;
+export function shareLog(): ShareEvent[] {
+  try { return JSON.parse(localStorage.getItem(logKey()) ?? '[]') as ShareEvent[]; } catch { return []; }
+}
+export function logShare(e: ShareEvent) {
+  try { localStorage.setItem(logKey(), JSON.stringify([e, ...shareLog()].slice(0, 40))); } catch { /* only the log */ }
+  changed();
+}
+/** Something came in since the Share page was last looked at. */
+export function shareNews() {
+  let seen = 0;
+  try { seen = Number(localStorage.getItem(seenKey())) || 0; } catch { /* none */ }
+  return shareLog().some((e) => e.incoming && e.at > seen) || getFollows().some((f) => !f.ended && (f.unseen?.docs || f.unseen?.notes));
+}
+export function markShareSeen() {
+  try { localStorage.setItem(seenKey(), String(Date.now())); } catch { /* fine */ }
+  changed();
+}
+/** The reader opened a followed library: its "new" marks go. */
+export function clearUnseen(code: string) {
+  const list = getFollows();
+  const f = list.find((x) => x.code === code);
+  if (f?.unseen) { delete f.unseen; putFollows(list); }
+}
+
+function noteArrivals(f: Follow, m: Manifest, r: ReceiveResult) {
+  const names = (ids: string[]) => ids.map((id) => m.items.find((i) => i.id === id)?.name ?? '').filter(Boolean);
+  const notes = r.inkIds.filter((id) => !r.addedIds.includes(id));
+  if (!r.addedIds.length && !notes.length) return;
+  f.unseen = { docs: (f.unseen?.docs ?? 0) + r.addedIds.length, notes: (f.unseen?.notes ?? 0) + notes.length };
+  if (r.addedIds.length) logShare({ at: Date.now(), who: f.by ?? m.by, kind: 'added', docs: names(r.addedIds), incoming: true });
+  if (notes.length) logShare({ at: Date.now(), who: f.by ?? m.by, kind: 'notes', docs: names(notes), incoming: true });
+}
+
+// ---- document codes made here ----------------------------------------------------
+export interface MyCode { code: string; name: string; expires: number; at: number }
+const codesKey = () => `reader.mycodes.${currentSpace()}`;
+export function myCodes(): MyCode[] {
+  try { return (JSON.parse(localStorage.getItem(codesKey()) ?? '[]') as MyCode[]).filter((c) => c.expires > Date.now()); } catch { return []; }
+}
+function rememberCode(c: MyCode) {
+  try { localStorage.setItem(codesKey(), JSON.stringify([c, ...myCodes()].slice(0, 30))); } catch { /* only the list */ }
+  changed();
 }
 
 let checking: Promise<number> | null = null;
@@ -570,12 +644,14 @@ export function checkFollows(): Promise<number> {
           if (m.kind !== 'lib') continue;
           f.checkedAt = Date.now();
           f.collab = Boolean(m.collab);
+          if (!f.registered) { f.registered = true; void registerFollow(f.code); }
           if (f.updated === m.updated) continue; // nothing new there
           if (m.items.length) f.folder ??= await folderFor(m.by);
           const r = await receive(m, { folder: f.folder, follow: f });
           f.updated = m.updated;
           n += r.added + r.updated;
           f.by = m.by ?? f.by;
+          noteArrivals(f, m, r);
           f.checkedAt = Date.now();
         } catch (err) {
           if (err instanceof ShareError && err.code === 'not_found') f.ended = true;
@@ -629,6 +705,8 @@ export function sendBack(): Promise<void> {
             await post('contribute', { code: f.code, by, docs: batch });
             f.sent ??= {};
             for (const d of batch) { f.sent[d.id] = d.inkAt; dirty.delete(d.id); }
+            const names = (await Promise.all(batch.map((d) => getMeta(d.id)))).map((x) => x?.name ?? '').filter(Boolean);
+            logShare({ at: Date.now(), who: f.by, kind: 'sentBack', docs: names, incoming: false });
             putDirty(dirty);
             changedAny = true;
           } catch (err) {
@@ -698,6 +776,7 @@ export function takeFromFollowers(): Promise<number> {
       if (!res.collab) return 0;
       const taken = getTaken();
       const inked: string[] = [];
+      const got: Record<string, string[]> = {};
       for (const person of res.from) {
         const mine = (taken[person.key] ??= {});
         for (const [id, d] of Object.entries(person.docs)) {
@@ -710,11 +789,12 @@ export function takeFromFollowers(): Promise<number> {
           const before = new Set(had?.ids ?? []);
           const keep: InkLog = {};
           for (const [sid, entry] of Object.entries(theirs)) if (!own[sid] || before.has(sid)) keep[sid] = entry;
-          if (await mergeInk(id, keep)) { inked.push(id); n++; }
+          if (await mergeInk(id, keep)) { inked.push(id); n++; (got[person.by ?? ''] ??= []).push(meta.name); }
           mine[id] = { inkAt: d.inkAt, ids: [...new Set([...before, ...Object.keys(keep)])] };
         }
       }
       try { localStorage.setItem(takenKey(), JSON.stringify(taken)); } catch { /* taken again next time; merging twice changes nothing */ }
+      for (const [who, docs] of Object.entries(got)) logShare({ at: Date.now(), who: who || undefined, kind: 'tookIn', docs, incoming: true });
       if (inked.length) {
         void import('./sync/engine').then(({ announceArrivals, syncDoc }) => {
           announceArrivals([], inked);
@@ -748,6 +828,8 @@ interface LibraryState {
   store?: 'blob' | 'r2';
   /** Both ways: followers' notes come back here. */
   collab?: boolean;
+  /** How many people follow it (no names). */
+  followers?: number;
 }
 
 const libKey = () => `reader.libshare.${currentSpace()}`;

@@ -417,12 +417,13 @@ export const VibrateIcon = () => (
   </Icon>
 );
 
+/** Sharing: two leaves touching (Leafpage's leaf, given to someone). */
 export const ShareIcon = () => (
   <Icon>
-    <circle cx="18" cy="5.5" r="2.5" />
-    <circle cx="6" cy="12" r="2.5" />
-    <circle cx="18" cy="18.5" r="2.5" />
-    <path d="M8.2 10.8l7.6-4.1M8.2 13.2l7.6 4.1" />
+    <path d="M3.5 17.5C3.5 10.6 7.6 6 14.5 6c0 6.9-4.4 11.5-11 11.5z" />
+    <path d="M3.5 17.5c2.6-2.8 5-5 7.6-6.8" />
+    <path d="M20.5 7.5c0 5.6-3.3 9.5-8.9 9.5 0-5.6 3.4-9.5 8.9-9.5z" />
+    <path d="M11.6 17c2.4-2.3 4.4-4 6.6-5.4" />
   </Icon>
 );
 

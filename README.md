@@ -388,6 +388,15 @@ account menu (and on the phone's Me page) and the choice is kept in `reader.fast
 
 ## Share codes
 
+Sharing has its own place: a fourth tab, **Sharing** (`SharePage`, two-leaves icon `ShareIcon`), on the computer's top bar
+and the phone's bottom bar (the phone's PDF tools moved to the + sheet and the Me page). It holds Enter a code, My library
+(the code, how many people follow it, Both ways, sending progress), the document codes made here and how long they last,
+the libraries followed (covers, "new" marks; opening one opens its folder) and a short log of what happened. A dot on the
+tab says something came in. The welcome page opens with a band about it (`landing/ShareBand.tsx`, an SVG scene animated
+with SMIL, still under reduced motion and fast mode), and signed-in people see a one-time note about it in the library
+(`WhatsNew`, key `reader.whatsnew.share`; never over a document being read). Followers are counted on the server with a
+marker per person (`f/<CODE>/<key>.json`, no names).
+
 A document (`ShareDocDialog`, from a card's share button, the phone's ⋮ sheet or the reader's menu) goes to someone as an
 8-character code (`ABCD-2345`, letters and digits that can't be confused), with its ink, book marks and page notes when
 "Send my notes and marks too" is on. It works for 7 days and holds up to 100 MB. A whole library can be shared too
