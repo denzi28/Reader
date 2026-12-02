@@ -377,6 +377,17 @@ will let the same PDF match its notes on another device later.
   `public/pdfjs/` (git-ignored); `dev` and `build` run it automatically.
 - Ink is saved on the device only. Clearing site data removes it.
 
+## Night paper and pictures
+
+Night paper turns a page's colours around (`NIGHT_FILTER` in `PageView.tsx`). Photos would come out as negatives, so on
+night paper each page is drawn off-screen first and `lib/nightImages.ts` finds its pictures from the PDF's own drawing
+commands (`paintImageXObject` and inline images, placed through the transforms, form XObjects included). Each picture
+larger than 1% of the page is sampled: mostly blank paper with dark marks and hardly any colour (a scan of text, a
+black-and-white drawing) is turned around with the page, which reads best; anything with colour or many mid-tones is a
+photo and keeps its own colours, a little dimmed (`PHOTO_NIGHT_FILTER`). Where the browser can't filter a canvas, the
+same night look is done by hand (`nightByHand`). Pictures added as files (PNG, JPEG…) are PDFs of one picture, so they
+follow the same rule.
+
 ## Fast mode
 
 For old tablets and phones (`src/lib/fastMode.ts`): no animations or transitions, no blur behind the bars (they turn solid),

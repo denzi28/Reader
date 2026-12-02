@@ -6,6 +6,7 @@ import { displayColor, drawStroke, drawStrokes, newId, SELECT_COLOR, strokeHit, 
 import { boxOf, eraseArea, lassoPick, simStroke, type Sim } from '../lib/inkOps';
 import { PALM_WINDOW_MS, type PointerHub } from '../lib/pointerHub';
 import { queueRender } from '../lib/renderQueue';
+import { nightByHand, photosOnPage, PHOTO_NIGHT_FILTER } from '../lib/nightImages';
 import type { InkPoint, InkTool, Stroke, Tool } from '../lib/types';
 import { SelectionLayer, type SelectionApi } from './SelectionLayer';
 
@@ -146,7 +147,8 @@ function PageViewImpl(props: Props) {
         // A page appearing for the first time is invisible until it is ready, so
         // it can be drawn straight in. Re-renders (zoom, theme) go off-screen and
         // are swapped in whole, so the page never flashes blank.
-        const direct = canvas.width === 0 && !bake;
+        // On night paper it is always drawn off-screen first, so the photos on it can be found.
+        const direct = canvas.width === 0 && !dark;
         const target = direct ? canvas : document.createElement('canvas');
         target.width = w;
         target.height = h;
@@ -154,14 +156,25 @@ function PageViewImpl(props: Props) {
         await task.promise;
         if (cancelled) return;
         tintPaper(target);
+        // Night paper turns the page around; photos on it keep their own colours (see lib/nightImages).
+        const keep = dark ? await photosOnPage(page, viewport, target).catch(() => []) : [];
+        if (cancelled) return;
         if (!direct) {
           canvas.width = w;
           canvas.height = h;
           const out = canvas.getContext('2d');
-          if (bake && out) out.filter = NIGHT_FILTER;
-          out?.drawImage(target, 0, 0);
+          if (bake && out) {
+            out.filter = NIGHT_FILTER;
+            out.drawImage(target, 0, 0);
+            out.filter = PHOTO_NIGHT_FILTER;
+            for (const r of keep) out.drawImage(target, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+            out.filter = 'none';
+          } else {
+            out?.drawImage(target, 0, 0);
+            if (dark && keep.length) nightByHand(canvas, keep);
+          }
         }
-        setBaked(dark && CAN_BAKE_FILTER);
+        setBaked(dark && (CAN_BAKE_FILTER || keep.length > 0));
         setReady(true);
       };
       // On sharp screens a page first appears from a quick, plain-resolution
