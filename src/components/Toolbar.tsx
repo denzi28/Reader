@@ -7,10 +7,10 @@ import {
 import type { ToolPrefs } from '../lib/toolPrefs';
 import type { Tool } from '../lib/types';
 import {
-import { GlassRange, GlassToggle } from './glass';
   EraserIcon, HandIcon, HighlighterIcon, LassoIcon, MinusIcon,
   MoreHIcon, PenIcon, PlusIcon, RedoIcon, SelectAllIcon, TextNoteIcon, TrashIcon, UndoIcon,
 } from './icons';
+import { GlassRange, GlassToggle } from './glass';
 
 interface Props {
   tool: Tool;
