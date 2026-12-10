@@ -7,6 +7,7 @@ import { InstallChip } from './PwaBits';
 import { PlanCard } from './Paywall';
 import { setFast, useFast } from '../lib/fastMode';
 import { AlertIcon, BoltIcon, CloudIcon, MoonIcon, ShareIcon, SparkIcon, SunIcon, SyncIcon, UserIcon } from './icons';
+import { glassConfirm } from './glass/dialogs';
 
 const LABEL: Record<SyncStatus['state'], string> = {
   off: t('Sign in with Google'),
@@ -239,7 +240,7 @@ export function AccountMenu({ dark, onTheme, docCount, onTour }: { dark: boolean
                 onClick={async () => {
                   setOpen(false);
                   await Promise.race([syncAll(), new Promise((r) => setTimeout(r, 3000))]);
-                  const ok = window.confirm(signOutQuestion());
+                  const ok = await glassConfirm(signOutQuestion(), { confirm: t('Sign out'), destructive: true });
                   if (ok) void disconnect();
                 }}
               >
@@ -289,7 +290,7 @@ export function AccountCard() {
           className="link"
           onClick={async () => {
             await Promise.race([syncAll(), new Promise((r) => setTimeout(r, 3000))]);
-            const ok = window.confirm(signOutQuestion());
+            const ok = await glassConfirm(signOutQuestion(), { confirm: t('Sign out'), destructive: true });
             if (ok) void disconnect();
           }}
         >

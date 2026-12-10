@@ -4167,3 +4167,9 @@ button.me-row { cursor: pointer; }
 .whatsnew-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; margin-top: 0.4rem; }
 .whatsnew-actions .button { display: inline-flex; align-items: center; gap: 0.5rem; }
 .whatsnew-actions .button svg { width: 20px; height: 20px; }
+
+/* Liquid Glass switch rows: the glass switch's own label fills the row, the switch on the trailing edge. */
+.me-row-glass { cursor: default; }
+.me-glass { flex: 1; min-width: 0; }
+.me-glass > div { display: flex; width: 100%; justify-content: space-between; }
+.me-glass label { text-align: start; }

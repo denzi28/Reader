@@ -16,6 +16,7 @@ import { AccountCard, GlobeIcon } from './SyncControl';
 import { TOOLS, type ToolId } from './toolList';
 import { Cover } from './Cover';
 import { ToolArt } from './ToolArt';
+import { GlassSwitchRow } from './glass';
 
 export type PhoneTab = 'shelf' | 'notes' | 'tools' | 'share' | 'me';
 
@@ -270,31 +271,13 @@ export function MePage({ dark, onTheme, docCount, onTour, onTools }: { dark: boo
       <InstallChip card />
       <PlanCard docCount={docCount} />
       <div className="me-card me-list">
-        <button className="me-row" onClick={onTheme} role="switch" aria-checked={dark}>
-          <span className="me-row-icon">{dark ? <SunIcon /> : <MoonIcon />}</span>
-          <span className="me-row-text">
-            <span className="me-row-title">{t('Night paper')}</span>
-            <span className="me-row-sub">{t('Easier on the eyes in the dark')}</span>
-          </span>
-          <span className={`switch${dark ? ' on' : ''}`} aria-hidden="true" />
-        </button>
-        <button className="me-row" onClick={() => setFast(!fast)} role="switch" aria-checked={fast}>
-          <span className="me-row-icon"><BoltIcon /></span>
-          <span className="me-row-text">
-            <span className="me-row-title">{t('Fast mode')}</span>
-            <span className="me-row-sub">{t('No animations or blur, for older devices')}</span>
-          </span>
-          <span className={`switch${fast ? ' on' : ''}`} aria-hidden="true" />
-        </button>
+        <GlassSwitchRow icon={dark ? <SunIcon /> : <MoonIcon />} title={t('Night paper')} sub={t('Easier on the eyes in the dark')}
+          checked={dark} onChange={(next) => { if (next !== dark) onTheme(); }} />
+        <GlassSwitchRow icon={<BoltIcon />} title={t('Fast mode')} sub={t('No animations or blur, for older devices')}
+          checked={fast} onChange={setFast} />
         {hapticsSupported && (
-          <button className="me-row" onClick={() => { const next = !touch; setTouch(next); setHaptics(next); }} role="switch" aria-checked={touch}>
-            <span className="me-row-icon"><VibrateIcon /></span>
-            <span className="me-row-text">
-              <span className="me-row-title">{t('Touch feedback')}</span>
-              <span className="me-row-sub">{t('A light vibration when you tap')}</span>
-            </span>
-            <span className={`switch${touch ? ' on' : ''}`} aria-hidden="true" />
-          </button>
+          <GlassSwitchRow icon={<VibrateIcon />} title={t('Touch feedback')} sub={t('A light vibration when you tap')}
+            checked={touch} onChange={(next) => { setTouch(next); setHaptics(next); }} />
         )}
         {onTools && (
           <button className="me-row" onClick={onTools}>

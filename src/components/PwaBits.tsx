@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../lib/i18n';
 import { useInstall, useUpdate } from '../lib/pwa';
 import { CloseIcon, DownloadIcon } from './icons';
+import { toast } from './glass/dialogs';
 
 const DISMISSED = 'reader.install.dismissed';
 const wasDismissed = () => {
@@ -18,14 +19,16 @@ const bold = (text: string, word: string) => {
 /** "A new version is ready": the old one keeps running until the reader says reload. */
 export function UpdateToast() {
   const { ready, apply } = useUpdate();
-  if (!ready) return null;
-  return createPortal(
-    <div className="update-toast" role="status">
-      <span>{t('A new version is ready.')}</span>
-      <button className="chip-button chip-primary" onClick={apply}>{t('Reload')}</button>
-    </div>,
-    document.body,
-  );
+  // A glass toast that stays until the reader reloads or swipes it away.
+  useEffect(() => {
+    if (!ready) return;
+    toast.info(t('A new version is ready.'), {
+      id: 'leafpage-update',
+      duration: Infinity,
+      action: { label: t('Reload'), onAction: apply },
+    });
+  }, [ready, apply]);
+  return null;
 }
 
 /** Offers to put the app on the home screen: one tap where the browser allows it, the steps on an iPhone. */

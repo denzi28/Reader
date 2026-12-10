@@ -10,6 +10,8 @@ import type { DocMeta } from '../lib/types';
 import { Cover } from './Cover';
 import { Busy, CodeCard, message, SignInFirst } from './ShareDialogs';
 import { CodeIcon, ShareIcon, SyncIcon } from './icons';
+import { GlassSwitchRow } from './glass';
+import { glassConfirm } from './glass/dialogs';
 
 /** Re-renders when anything about sharing changes. */
 export function useShareState() {
@@ -94,9 +96,9 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
       .finally(() => setStarting(false));
   };
   const on = Boolean(lib?.code);
-  const toggle = () => {
+  const toggle = async () => {
     if (on) {
-      if (!window.confirm(t('Stop sharing your library? The code stops working and the copies on our server are deleted. People who followed keep what they already have.'))) return;
+      if (!(await glassConfirm(t('Stop sharing your library? The code stops working and the copies on our server are deleted. People who followed keep what they already have.'), { confirm: t('Stop sharing'), destructive: true }))) return;
       void run(t('Stopping…'), stopLibrary);
     } else sendLibrary();
   };
@@ -108,13 +110,9 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
         <SignInFirst why={t('Sign in with Google to share your library with friends.')} />
       ) : busy ? <Busy text={busy} progress={null} /> : (
         <>
-          <button className="me-row share-switch" role="switch" aria-checked={on || starting} disabled={!looked || (starting && !on)} onClick={toggle}>
-            <span className="me-row-text">
-              <span className="me-row-title">{t('Share my library')}</span>
-              <span className="me-row-sub">{t('Friends with the code get what you add and write, as you go')}</span>
-            </span>
-            <span className={`switch${on || starting ? ' on' : ''}`} aria-hidden="true" />
-          </button>
+          <GlassSwitchRow className="share-switch" title={t('Share my library')} sub={t('Friends with the code get what you add and write, as you go')}
+            checked={on || starting} disabled={!looked || (starting && !on)}
+            onChange={(next) => { if (next !== (on || starting)) void toggle(); }} />
           {starting && !on && <Busy text={t('Making your code…')} progress={null} />}
           {on && lib?.code && (
             <>
@@ -127,13 +125,9 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
                   lib.updated ? t('sent {when}', { when: ago(lib.updated) }) : '',
                 ].filter(Boolean).join(' · ')}
               />
-              <button className="me-row share-switch" role="switch" aria-checked={Boolean(lib.collab)} onClick={() => void run(t('Saving…'), () => setBothWays(!lib.collab))}>
-                <span className="me-row-text">
-                  <span className="me-row-title">{t('Both ways')}</span>
-                  <span className="me-row-sub">{t('Notes that people with the code write on these documents come to you too, and from you to everyone')}</span>
-                </span>
-                <span className={`switch${lib.collab ? ' on' : ''}`} aria-hidden="true" />
-              </button>
+              <GlassSwitchRow className="share-switch" title={t('Both ways')}
+                sub={t('Notes that people with the code write on these documents come to you too, and from you to everyone')}
+                checked={Boolean(lib.collab)} onChange={(next) => void run(t('Saving…'), () => setBothWays(next))} />
               {sending && sending.total > 0 && (
                 <div className="share-sending" role="status">
                   <p><b>{t('Sending: {done} of {total}', { done: sending.done, total: count(sending.total, 'document', 'documents') })}</b></p>
@@ -144,10 +138,10 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
               {Boolean(lib.skipped) && <p className="share-warn">{t('{what} did not fit in {max} and are not shared.', { what: count(lib.skipped!, 'document', 'documents'), max: sizeText(LIBRARY_LIMIT) })}</p>}
               <div className="share-links">
                 <button disabled={Boolean(sending)} onClick={sendLibrary}><SyncIcon />{t('Send now')}</button>
-                <button onClick={() => {
-                  if (window.confirm(t('Make a new code? The old one stops working; people who followed it will need the new one.'))) void run(t('Making a new code…'), rotateLibraryCode);
+                <button onClick={async () => {
+                  if (await glassConfirm(t('Make a new code? The old one stops working; people who followed it will need the new one.'), { confirm: t('New code') })) void run(t('Making a new code…'), rotateLibraryCode);
                 }}>{t('New code')}</button>
-                <button className="danger" onClick={toggle}>{t('Stop sharing')}</button>
+                <button className="danger" onClick={() => void toggle()}>{t('Stop sharing')}</button>
               </div>
               <p className="share-small">{t('Documents kept only on this device are not shared. A copy of what you share is kept on our server while sharing is on.')}</p>
             </>
@@ -197,8 +191,8 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
             {!f.ended && f.collab && <span>{t('Both ways')}</span>}
           </span>
         </button>
-        <button className="hub-unfollow" onClick={() => {
-          if (window.confirm(t('Stop following? What you already have stays in your library.'))) unfollow(f.code);
+        <button className="hub-unfollow" onClick={async () => {
+          if (await glassConfirm(t('Stop following? What you already have stays in your library.'), { confirm: t('Unfollow'), destructive: true })) unfollow(f.code);
         }}>{t('Unfollow')}</button>
       </li>
     );

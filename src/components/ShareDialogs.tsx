@@ -10,6 +10,7 @@ import type { DocMeta } from '../lib/types';
 import { BookLoader } from './BookLoader';
 import { CheckIcon, CloseIcon, CopyIcon, ShareIcon } from './icons';
 import { GoogleButton } from './SyncControl';
+import { GlassSwitchRow } from './glass';
 
 const size = sizeText;
 const percent = (p: Progress | null) => (p && p.total ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0);
@@ -130,13 +131,9 @@ export function ShareDocDialog({ doc, onClose }: { doc: DocMeta; onClose: () => 
         <>
           <p className="share-lead">{t('Anyone you give the code to can add this document to their own library. Their changes stay theirs.')}</p>
           {doc.kind !== 'note' && (
-            <button className="me-row share-switch" role="switch" aria-checked={notes} onClick={() => setNotes((v) => !v)}>
-              <span className="me-row-text">
-                <span className="me-row-title">{t('Send my notes and marks too')}</span>
-                <span className="me-row-sub">{pageNotes > 0 ? t('Pen, highlights, typed notes and {notes}', { notes: count(pageNotes, 'page note', 'page notes') }) : t('Pen, highlights and typed notes')}</span>
-              </span>
-              <span className={`switch${notes ? ' on' : ''}`} aria-hidden="true" />
-            </button>
+            <GlassSwitchRow className="share-switch" title={t('Send my notes and marks too')}
+              sub={pageNotes > 0 ? t('Pen, highlights, typed notes and {notes}', { notes: count(pageNotes, 'page note', 'page notes') }) : t('Pen, highlights and typed notes')}
+              checked={notes} onChange={setNotes} />
           )}
           <button className="button newnote-go" disabled={!docs} onClick={() => void go()}>{t('Make a code')}</button>
         </>

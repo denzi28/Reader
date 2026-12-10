@@ -7,6 +7,7 @@ import {
 } from '../lib/book/settings';
 import type { BookMark } from '../lib/types';
 import { CheckIcon, FileIcon, SearchIcon, TrashIcon, CloseIcon } from './icons';
+import { GlassRange, GlassSeg, GlassToggle } from './glass';
 
 /** A panel over the book: a sheet from the bottom on a phone, a card or a drawer beside it on a computer. */
 export function BookSheet({ kind, label, onClose, children }: { kind: 'pop' | 'drawer'; label: string; onClose: () => void; children: ReactNode }) {
@@ -37,13 +38,7 @@ const FONTS: { id: BookFont; label: string }[] = [
 ];
 
 function Seg<T extends string>({ label, value, options, onPick }: { label: string; value: T; options: [T, string][]; onPick: (v: T) => void }) {
-  return (
-    <div className="bk-seg" role="radiogroup" aria-label={label}>
-      {options.map(([id, text]) => (
-        <button key={id} role="radio" aria-checked={value === id} className={value === id ? 'on' : ''} onClick={() => onPick(id)}>{text}</button>
-      ))}
-    </div>
-  );
+  return <GlassSeg label={label} value={value} options={options} onPick={onPick} />;
 }
 
 export function ReadingPanel({ settings, change, themeNow, wide, onPdf, imageOnly, zoom }: {
@@ -77,12 +72,9 @@ export function ReadingPanel({ settings, change, themeNow, wide, onPdf, imageOnl
             style={{ fontFamily: FONT_STACKS[f.id], fontStyle: f.id === 'classic' ? 'italic' : undefined }} onClick={() => change({ font: f.id })}>{f.label}</button>
         ))}
       </div>
-      <div className="bk-lab">{t('Size')}</div>
       <div className="bk-sizer">
-        <span className="bk-a1" aria-hidden="true">A</span>
-        <input type="range" className="bk-range" min={SIZE_RANGE[0]} max={SIZE_RANGE[1]} step={1} value={settings.size} aria-label={t('Text size')}
-          onChange={(e) => change({ size: Number(e.target.value) })} />
-        <span className="bk-a2" aria-hidden="true">A</span>
+        <GlassRange label={t('Text size')} min={SIZE_RANGE[0]} max={SIZE_RANGE[1]} value={settings.size}
+          startIcon="minus" endIcon="plus" onChange={(size) => change({ size })} />
       </div>
       <div className="bk-lab">{t('Spacing')}</div>
       <Seg label={t('Line spacing')} value={settings.spacing} options={[['tight', t('Tight')], ['normal', t('Normal')], ['roomy', t('Roomy')]]} onPick={(spacing) => change({ spacing })} />
@@ -92,12 +84,11 @@ export function ReadingPanel({ settings, change, themeNow, wide, onPdf, imageOnl
       )}
       {imageOnly && zoom && (
         <>
-          <div className="bk-lab">{t('Zoom · {n}%', { n: Math.round(zoom.value * 100) })}</div>
           <div className="bk-sizer">
-            <span className="bk-a1" aria-hidden="true">−</span>
-            <input type="range" className="bk-range" min={Math.round(Math.log(zoom.min) * 100)} max={Math.round(Math.log(zoom.max) * 100)} step={1}
-              value={Math.round(Math.log(zoom.value) * 100)} aria-label={t('Zoom')} onChange={(e) => zoom.onChange(Math.exp(Number(e.target.value) / 100))} />
-            <span className="bk-a1" aria-hidden="true">+</span>
+            <GlassRange label={t('Zoom · {n}%', { n: Math.round(zoom.value * 100) })}
+              min={Math.round(Math.log(zoom.min) * 100)} max={Math.round(Math.log(zoom.max) * 100)}
+              value={Math.round(Math.log(zoom.value) * 100)} startIcon="minus" endIcon="plus"
+              onChange={(v) => zoom.onChange(Math.exp(v / 100))} />
           </div>
           <div className="bk-fits">
             <button className="chip-button" onClick={zoom.onFitPage}>{t('Whole page')}</button>
@@ -115,17 +106,14 @@ export function ReadingPanel({ settings, change, themeNow, wide, onPdf, imageOnl
       )}
       <div className="bk-lab">{t('Eye comfort')}</div>
       <div className="bk-comfort">
-        <label className="bk-switch">
-          <span>{t('Warm filter')}<small>{t('Less blue light for night reading')}</small></span>
-          <input type="checkbox" role="switch" checked={settings.comfort} onChange={(e) => change({ comfort: e.target.checked })} />
-          <i aria-hidden="true" />
-        </label>
-        <div className="bk-sizer">
-          <span className="bk-a1" aria-hidden="true">{t('Soft')}</span>
-          <input type="range" className="bk-range" min={WARMTH_RANGE[0]} max={WARMTH_RANGE[1]} step={1} value={settings.warmth} disabled={!settings.comfort}
-            aria-label={t('Filter strength')} onChange={(e) => change({ warmth: Number(e.target.value) })} />
-          <span className="bk-a1" aria-hidden="true">{t('Warm')}</span>
-        </div>
+        <GlassToggle label={t('Warm filter')} description={t('Less blue light for night reading')}
+          checked={settings.comfort} onChange={(comfort) => change({ comfort })} />
+        {settings.comfort && (
+          <div className="bk-sizer">
+            <GlassRange label={t('Filter strength')} min={WARMTH_RANGE[0]} max={WARMTH_RANGE[1]} value={settings.warmth}
+              onChange={(warmth) => change({ warmth })} />
+          </div>
+        )}
       </div>
       {onPdf && (
         <button className="bk-tog" onClick={onPdf}>

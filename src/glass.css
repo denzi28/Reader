@@ -1,0 +1,15 @@
+/*
+ * Tailwind CSS v4 for the Liquid Glass UI components (src/components/liquid-glass), and nothing else.
+ * No preflight: Leafpage's own reset in styles.css stays in charge. Utilities are unlayered so a
+ * class wins over Leafpage's element rules (button { ... }) the way the kit expects.
+ * Only the kit's folder and the files that place glass controls are scanned, so Leafpage's own class
+ * names (bk-grid, page-grid…) never turn into Tailwind rules.
+ */
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" source(none);
+
+@source "./components/liquid-glass";
+@source "./components/glass";
+
+/* Leafpage's night paper is :root[data-theme='dark']. */
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));

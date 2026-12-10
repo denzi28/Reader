@@ -33,6 +33,8 @@ import { SharePage, useShareState } from './SharePage';
 import { followedFolder, followedFrom, shareNews, startSharing, takePendingCode } from '../lib/share';
 import { NewNote } from './NewNote';
 import type { ToolId } from './toolList';
+import { glassConfirm } from './glass/dialogs';
+import { GlassIconTabs, GlassQuietSelect } from './glass';
 
 interface Props {
   dark: boolean;
@@ -563,7 +565,7 @@ export function Library(props: Props) {
     const question = n
       ? t('Delete the folder “{name}”? The {docs} in it will go back to your library.', { name: f.name, docs: plural(n, 'document', 'documents') })
       : t('Delete the folder “{name}”?', { name: f.name });
-    if (!window.confirm(question)) return;
+    if (!(await glassConfirm(question, { confirm: t('Delete folder'), destructive: true }))) return;
     await deleteFolder(f.id);
     onFolder(null);
     void refresh();
@@ -699,7 +701,7 @@ export function Library(props: Props) {
           aria-label={t('Remove {name}', { name: d.name })}
           title={t('Remove from this device')}
           onClick={async () => {
-            if (mayRemove(d) && window.confirm(t('Remove “{name}” and its notes from this device?', { name: d.name }))) {
+            if (mayRemove(d) && await glassConfirm(t('Remove “{name}” and its notes from this device?', { name: d.name }), { confirm: t('Remove'), destructive: true })) {
               await deleteDoc(d.id);
               void refresh();
             }
@@ -1068,16 +1070,10 @@ export function Library(props: Props) {
                   )}
                   {shown.length > 1 && !phone && (
                     <span className="shelf-controls">
-                      <label className="sort">
-                        <span className="sr-only">{t('Sort by')}</span>
-                        <select value={sortBy} onChange={(e) => setSortBy(e.target.value as SortBy)}>
-                          {SORTS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-                        </select>
-                      </label>
-                      <span className="view-toggle" role="group" aria-label={t('View')}>
-                        <button className={view === 'grid' ? 'on' : ''} aria-pressed={view === 'grid'} aria-label={t('Grid')} title={t('Grid')} onClick={() => setView('grid')}><GridIcon /></button>
-                        <button className={view === 'list' ? 'on' : ''} aria-pressed={view === 'list'} aria-label={t('List')} title={t('List')} onClick={() => setView('list')}><ListIcon /></button>
-                      </span>
+                      <GlassQuietSelect label={t('Sort by')} value={sortBy} onChange={setSortBy}
+                        options={SORTS.map((o) => ({ value: o.id, label: o.label }))} />
+                      <GlassIconTabs label={t('View')} value={view} onPick={setView}
+                        options={[{ value: 'grid', label: t('Grid'), icon: <GridIcon /> }, { value: 'list', label: t('List'), icon: <ListIcon /> }]} />
                     </span>
                   )}
                 </div>
@@ -1153,7 +1149,7 @@ export function Library(props: Props) {
           onRemove={async () => {
             const d = menuFor;
             setMenuFor(null);
-            if (mayRemove(d) && window.confirm(t('Remove “{name}” and its notes from this device?', { name: d.name }))) { await deleteDoc(d.id); void refresh(); }
+            if (mayRemove(d) && await glassConfirm(t('Remove “{name}” and its notes from this device?', { name: d.name }), { confirm: t('Remove'), destructive: true })) { await deleteDoc(d.id); void refresh(); }
           }}
         />
       )}

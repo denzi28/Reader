@@ -564,4 +564,6 @@ export const trLibrary: Record<string, string> = {
   "Turn it on and their notes come back to you, and on to everyone.": "Açarsan onların notları da sana gelir, senden de herkese gider.",
   "Open Sharing": "Paylaşım’a git",
   "Later": "Sonra",
+  "Show less": "Daha az",
+  "Notifications": "Bildirimler",
 };

@@ -25,6 +25,8 @@
     "@tiptap/react": "^3.32.0",
     "@tiptap/starter-kit": "^3.32.0",
     "@tiptap/suggestion": "^3.32.0",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "@vercel/blob": "^2.9.0",
     "aws4fetch": "^1.0.20",
     "cfb": "^1.2.2",
@@ -38,9 +40,11 @@
     "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
+    "tailwindcss": "4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.3.4"
   }

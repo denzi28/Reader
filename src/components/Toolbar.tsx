@@ -7,6 +7,7 @@ import {
 import type { ToolPrefs } from '../lib/toolPrefs';
 import type { Tool } from '../lib/types';
 import {
+import { GlassRange, GlassToggle } from './glass';
   EraserIcon, HandIcon, HighlighterIcon, LassoIcon, MinusIcon,
   MoreHIcon, PenIcon, PlusIcon, RedoIcon, SelectAllIcon, TextNoteIcon, TrashIcon, UndoIcon,
 } from './icons';
@@ -149,16 +150,13 @@ function Panel(p: Props) {
               onClick={() => onPrefs({ eraserMode: id })}>{text}</button>
           ))}
         </div>
-        <label className="panel-row">
-          <span>{t('Size')}</span>
-          <input className="range" type="range" min={0} max={100} aria-label={t('Eraser size')}
-            value={pct(prefs.eraserSize, [0.004, 0.06])} onChange={(e) => onPrefs({ eraserSize: at(Number(e.target.value), [0.004, 0.06]) })} />
-        </label>
-        <label className="panel-row toggle">
-          <span>{t('Erase only highlighter')}</span>
-          <input type="checkbox" role="switch" checked={prefs.eraserOnlyHl} onChange={(e) => onPrefs({ eraserOnlyHl: e.target.checked })} />
-          <i aria-hidden="true" />
-        </label>
+        <div className="panel-row">
+          <GlassRange label={t('Eraser size')} min={0} max={100}
+            value={pct(prefs.eraserSize, [0.004, 0.06])} onChange={(v) => onPrefs({ eraserSize: at(v, [0.004, 0.06]) })} />
+        </div>
+        <div className="panel-row me-glass">
+          <GlassToggle label={t('Erase only highlighter')} checked={prefs.eraserOnlyHl} onChange={(eraserOnlyHl) => onPrefs({ eraserOnlyHl })} />
+        </div>
         <button className="panel-action danger" onClick={p.onClearPage}><TrashIcon /> {t('Erase everything on this page')}</button>
       </>
     );
