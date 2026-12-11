@@ -1,7 +1,9 @@
 // Fast mode, for old tablets and phones: no animation, no blur behind the bars, lighter shadows, and pages drawn
-// with fewer pixels. It is never on by itself: a note tells people once that it exists (and recommends it where
+// with fewer pixels, and the Liquid Glass controls in plain CSS. It is on by itself only in a browser with no
+// hardware acceleration (liteGraphics.ts) until the reader chooses. Otherwise: a note tells people once that it exists (and recommends it where
 // the device says it has little memory or few cores), and they switch it in the menu.
 import { useSyncExternalStore } from 'react';
+import { softwareGraphics } from './liteGraphics';
 
 const KEY = 'reader.fast';
 
@@ -19,7 +21,8 @@ export function fastOn(): boolean {
   if (on === null) {
     let saved: string | null = null;
     try { saved = localStorage.getItem(KEY); } catch { /* ignore */ }
-    on = saved === '1';
+    // Not chosen yet: on by itself in a browser with no hardware acceleration, where animation and blur stutter.
+    on = saved === '1' || (saved === null && softwareGraphics);
   }
   return on;
 }
