@@ -2,9 +2,9 @@ import { useRef, useState } from 'react';
 import { t } from '../lib/i18n';
 import { turnChange, type PageMove } from '../lib/carryNotes';
 import { pageSize } from '../lib/pdf';
-import { arrangePdf } from '../lib/pdfOps';
+import { arrangePdf, PdfPasswordError } from '../lib/pdfOps';
 import { ArrowIcon, BackIcon, CopyIcon, PlusIcon, RotateLeftIcon, RotateRightIcon, TrashIcon } from './icons';
-import { BigFileNotice, Busy, errorText, fileOf, Notice, PageThumb, PickOne, plural, Shell, usePdf, type ToolContext, type ToolDoc } from './toolKit';
+import { BigFileNotice, Busy, errorText, fileOf, Notice, PageThumb, PasswordAsk, PickOne, plural, Shell, usePdf, type ToolContext, type ToolDoc } from './toolKit';
 
 interface Step {
   key: number;
@@ -27,6 +27,7 @@ function Organizer({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: ToolD
   const [name, setName] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [locked, setLocked] = useState<{ error?: string | null; busy?: boolean } | null>(null);
 
   const kept = steps.filter((s) => !s.removed);
   const edited = steps.length !== doc.pages || steps.some((s, i) => s.removed || s.turn || s.from !== i);
@@ -46,11 +47,12 @@ function Organizer({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: ToolD
   });
   const addBlank = () => setSteps((cur) => [...cur, { key: keys.current++, from: null, turn: 0, removed: false }]);
 
-  const run = async () => {
+  const run = async (password = '') => {
     setError(null);
-    setBusy(t('Building the new document…'));
+    if (!password) setBusy(t('Building the new document…'));
     try {
-      const bytes = await arrangePdf(await fileOf(doc), kept.map((s) => ({ from: s.from, turn: s.turn })));
+      const bytes = await arrangePdf(await fileOf(doc), kept.map((s) => ({ from: s.from, turn: s.turn })), password);
+      setLocked(null);
       // Each kept page would take its notes along (a copied page gets its own copy), turned with the page.
       const moves: PageMove[] = [];
       if (pdf && !doc.temp) {
@@ -65,8 +67,13 @@ function Organizer({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: ToolD
         outputs: [{ name: name.trim() || t('{name} (edited)', { name: doc.name }), bytes, pages: kept.length, folder: ctx.folderOf(doc), sources: moves.length ? [{ docId: doc.id, moves }] : [] }],
       });
     } catch (err) {
-      setError(errorText(err));
       setBusy(null);
+      if (err instanceof PdfPasswordError) {
+        setLocked({ error: err.wrong ? err.message : null, busy: false });
+        return;
+      }
+      setLocked(null);
+      setError(errorText(err));
     }
   };
 
@@ -77,6 +84,18 @@ function Organizer({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: ToolD
       </button>}>
       <BigFileNotice bytes={doc.size} />
       {busy && <Busy label={busy} />}
+      {locked && (
+        <PasswordAsk
+          name={doc.name}
+          error={locked.error}
+          busy={locked.busy}
+          onSubmit={(pw) => {
+            setLocked({ busy: true, error: null });
+            void run(pw);
+          }}
+          onCancel={() => setLocked(null)}
+        />
+      )}
       {(error || loadError) && <Notice>{error ?? loadError}</Notice>}
 
       <div className="tool-bar">

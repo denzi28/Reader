@@ -2,7 +2,7 @@
 import type { RGB } from './color';
 import type { Ctx } from './ctx';
 import { type Grid, type GridCell, renderGrids } from './sheets';
-import type { PDFImage } from 'pdf-lib';
+import type { PDFImage } from '@cantoo/pdf-lib';
 import { type Block, defaultPara, Pager, type Run } from './render';
 
 /** Text from a file: UTF-8, or Windows Turkish/Western when it is not valid UTF-8. */

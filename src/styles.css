@@ -2548,6 +2548,7 @@ button.page-tile:active .page-tile-img { transform: scale(0.97); }
 .tool-ask-icon.save { background: var(--fc, var(--accent)); color: #fff; }
 .tool-ask-icon.warn { background: color-mix(in srgb, #b3261e 18%, var(--card)); color: #b3261e; }
 .tool-ask-card .save-option { justify-self: start; text-align: left; width: 100%; padding: 0.55rem 0.7rem; border: 1px solid var(--line); border-radius: 12px; }
+.tool-ask-card .tool-field { width: 100%; margin-top: 0.2rem; text-align: left; }
 
 /* ---- split: pages coloured by the document they go into ---- */
 .split-cell { --gc: var(--muted); position: relative; }

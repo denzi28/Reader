@@ -3,7 +3,7 @@ import { importPdf } from '../lib/importPdf';
 import { t } from '../lib/i18n';
 import { openPaywall, PlanLimit } from '../lib/plan';
 import { movedStrokes, type PageMove } from '../lib/carryNotes';
-import { mergePdfs, pageCount, parseRanges, splitPdf } from '../lib/pdfOps';
+import { decryptPdf, mergePdfs, pageCount, parseRanges, PdfPasswordError, splitPdf } from '../lib/pdfOps';
 import { createFolder, getMarkCounts, loadInk, recordInkEdit } from '../lib/storage';
 import { makeZip } from '../lib/zip';
 import type { DocMeta } from '../lib/types';
@@ -14,7 +14,7 @@ import { GoogleButton } from './SyncControl';
 import { OrganizeTool } from './OrganizeTool';
 import { TOOLS, type ToolId } from './toolList';
 import {
-  Busy, cleanName, DocList, errorText, fileOf, Notice, NotesAsk, type OutputSpec, PageThumb, PickOne, plural,
+  Busy, cleanName, DocList, errorText, fileOf, Notice, NotesAsk, type OutputSpec, PageThumb, PasswordAsk, PickOne, plural,
   BigFileNotice, SaveOption, Shell, usePdf, type ToolContext, type ToolDoc,
 } from './toolKit';
 
@@ -349,6 +349,7 @@ function MergeTool({ ctx, onClose }: { ctx: ToolContext; onClose: () => void }) 
   const [name, setName] = useState('');
   const [busy, setBusy] = useState<{ label: string; fraction?: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [locked, setLocked] = useState<{ key: string; name: string; blob: Blob; error?: string | null; busy?: boolean; retry?: boolean } | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
   const taken = new Set(items.flatMap((i) => (i.doc ? [i.doc.id] : [])));
@@ -373,29 +374,55 @@ function MergeTool({ ctx, onClose }: { ctx: ToolContext; onClose: () => void }) 
     }
   };
 
-  const run = async () => {
+  const run = async (list = items) => {
     setError(null);
     setBusy({ label: t('Reading your documents…') });
     try {
       const sources = [];
-      for (const i of items) sources.push({ blob: i.blob ?? (await fileOf(i.doc!)), name: i.name });
+      for (const i of list) sources.push({ blob: i.blob ?? (await fileOf(i.doc!)), name: i.name });
       const { bytes, counts } = await mergePdfs(sources, (done, all) => setBusy({ label: t('Joining {done} of {all}…', { done, all }), fraction: done / all }));
-      const folders = new Set(items.map((i) => (i.doc ? ctx.folderOf(i.doc) : null)));
+      const folders = new Set(list.map((i) => (i.doc ? ctx.folderOf(i.doc) : null)));
       const folder = folders.size === 1 ? [...folders][0] : null;
       // Where each page of each library document lands, in case the notes are brought along.
       let offset = 0;
       const from: OutputSpec['sources'] = [];
-      for (const [i, it] of items.entries()) {
+      for (const [i, it] of list.entries()) {
         if (it.doc) from.push({ docId: it.doc.id, moves: Array.from({ length: counts[i] }, (_, p) => ({ from: p, to: offset + p })) });
         offset += counts[i];
       }
       ctx.finish({
-        title: t('Merged {n} documents into one', { n: items.length }),
+        title: t('Merged {n} documents into one', { n: list.length }),
         outputs: [{ name: shownName, bytes, pages: offset, folder, sources: from }],
       });
     } catch (err) {
-      setError(errorText(err));
       setBusy(null);
+      if (err instanceof PdfPasswordError && err.sourceIndex !== undefined) {
+        const target = list[err.sourceIndex];
+        if (target) {
+          const blob = target.blob ?? (target.doc ? await fileOf(target.doc).catch(() => null) : null);
+          if (blob) {
+            setLocked({ key: target.key, name: target.name, blob, retry: true });
+            return;
+          }
+        }
+      }
+      setError(errorText(err));
+    }
+  };
+
+  const unlockItem = async (password: string) => {
+    if (!locked) return;
+    setLocked((cur) => (cur ? { ...cur, busy: true, error: null } : null));
+    try {
+      const { bytes, pages } = await decryptPdf(locked.blob, password, `“${locked.name}”`);
+      const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
+      const next = items.map((x) => (x.key === locked.key ? { ...x, blob, pages } : x));
+      const retry = locked.retry;
+      setItems(next);
+      setLocked(null);
+      if (retry) void run(next);
+    } catch (err) {
+      setLocked((cur) => (cur ? { ...cur, busy: false, error: errorText(err) } : null));
     }
   };
 
@@ -412,6 +439,15 @@ function MergeTool({ ctx, onClose }: { ctx: ToolContext; onClose: () => void }) 
       }
     >
       {busy && <Busy {...busy} />}
+      {locked && (
+        <PasswordAsk
+          name={locked.name}
+          error={locked.error}
+          busy={locked.busy}
+          onSubmit={(pw) => void unlockItem(pw)}
+          onCancel={() => setLocked(null)}
+        />
+      )}
       {error && <Notice>{error}</Notice>}
       <BigFileNotice bytes={items.reduce((n, i) => n + (i.doc?.size ?? i.blob?.size ?? 0), 0)} />
 
@@ -474,6 +510,7 @@ function SplitOptions({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: To
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState<{ label: string; fraction?: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [locked, setLocked] = useState<{ error?: string | null; busy?: boolean } | null>(null);
   const pages = doc.pages;
 
   // What the current settings would make.
@@ -500,12 +537,13 @@ function SplitOptions({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: To
       : g.length === 1 ? t('{name} (page {n})', { name: doc.name, n: g[0] + 1 })
       : t('{name} (pages {a}-{b})', { name: doc.name, a: g[0] + 1, b: g[g.length - 1] + 1 });
 
-  const run = async () => {
+  const run = async (password = '') => {
     setError(null);
-    setBusy({ label: t('Reading the document…') });
+    if (!password) setBusy({ label: t('Reading the document…') });
     try {
       const blob = await fileOf(doc);
-      const parts = await splitPdf(blob, plan.groups, (done, all) => setBusy({ label: t('Cutting {done} of {all}…', { done, all }), fraction: done / all }));
+      const parts = await splitPdf(blob, plan.groups, (done, all) => setBusy({ label: t('Cutting {done} of {all}…', { done, all }), fraction: done / all }), password);
+      setLocked(null);
       const several = parts.length > 1;
       ctx.finish({
         title: several ? t('Split into {n} PDFs', { n: parts.length }) : t('Pulled out {pages}', { pages: plural(plan.groups[0].length, 'page', 'pages') }),
@@ -519,8 +557,13 @@ function SplitOptions({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: To
         })),
       });
     } catch (err) {
-      setError(errorText(err));
       setBusy(null);
+      if (err instanceof PdfPasswordError) {
+        setLocked({ error: err.wrong ? err.message : null, busy: false });
+        return;
+      }
+      setLocked(null);
+      setError(errorText(err));
     }
   };
 
@@ -532,6 +575,18 @@ function SplitOptions({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: To
       footer={<button className="button" disabled={!files || !!busy} onClick={() => void run()}>{cta}</button>}>
       <BigFileNotice bytes={doc.size} />
       {busy && <Busy {...busy} />}
+      {locked && (
+        <PasswordAsk
+          name={doc.name}
+          error={locked.error}
+          busy={locked.busy}
+          onSubmit={(pw) => {
+            setLocked({ busy: true, error: null });
+            void run(pw);
+          }}
+          onCancel={() => setLocked(null)}
+        />
+      )}
       {(error || loadError) && <Notice>{error ?? loadError}</Notice>}
 
       <div className="segmented" role="tablist" aria-label={t('How to split')}>

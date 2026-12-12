@@ -1,7 +1,7 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { PdfOpError, pageCount } from '../lib/pdfOps';
+import { decryptPdf, PdfOpError, PdfPasswordError, pageCount } from '../lib/pdfOps';
 import { acquirePdf, releasePdf } from '../lib/pdf';
 import { matchRanges, searchTerms } from '../lib/search';
 import { getDocFile } from '../lib/storage';
@@ -10,7 +10,7 @@ import { downloadPdf } from '../lib/sync/engine';
 import { count, t } from '../lib/i18n';
 import type { DocMeta } from '../lib/types';
 import { Cover } from './Cover';
-import { BackIcon, CheckIcon, CloseIcon, MarkIcon, SearchIcon, UploadIcon } from './icons';
+import { BackIcon, CheckIcon, CloseIcon, MarkIcon, SearchIcon, ShieldIcon, UploadIcon } from './icons';
 import { TOOLS, type ToolId } from './toolList';
 import { isPhone } from '../lib/usePhone';
 
@@ -275,39 +275,118 @@ export function DocList({ docs, selected, onPick, empty, badge }: {
   );
 }
 
+/** Asks for a PDF's password when it cannot be opened without one. */
+export function PasswordAsk({ name, error, busy, onSubmit, onCancel }: {
+  name: string;
+  error?: string | null;
+  busy?: boolean;
+  onSubmit: (password: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState('');
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => { ref.current?.focus(); }, []);
+  return (
+    <div className="tool-busy tool-ask" role="alertdialog" aria-label={t('Enter password')}>
+      <form
+        className="tool-ask-card"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!busy && value) onSubmit(value);
+        }}
+      >
+        <span className="tool-ask-icon"><ShieldIcon /></span>
+        <h3>{t('Enter password')}</h3>
+        <p>{t('“{name}” needs a password before it can be edited.', { name })}</p>
+        <label className="tool-field">
+          <span className="sr-only">{t('Password')}</span>
+          <input
+            ref={ref}
+            type="password"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            placeholder={t('PDF password')}
+            autoComplete="off"
+            disabled={busy}
+          />
+          {error && <Notice>{error}</Notice>}
+        </label>
+        <button type="submit" className="button" disabled={busy || !value}>
+          {busy ? t('Unlocking…') : t('Unlock')}
+        </button>
+        <button type="button" className="link" onClick={onCancel} disabled={busy}>{t('Cancel')}</button>
+      </form>
+    </div>
+  );
+}
+
 /** The first screen of a one-document tool: choose the document. */
 export function PickOne({ ctx, tool, onPick, onClose }: { ctx: ToolContext; tool: ToolId; onPick: (d: ToolDoc) => void; onClose: () => void }) {
   const meta = TOOLS.find((x) => x.id === tool)!;
   const input = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [reading, setReading] = useState(false);
+  const [locked, setLocked] = useState<{ file: File; name: string; error?: string | null; busy?: boolean } | null>(null);
+
+  const finishPick = (name: string, size: number, pages: number, blob: Blob) => {
+    const now = Date.now();
+    onPick({
+      id: `temp-${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      size,
+      pages,
+      addedAt: now,
+      openedAt: now,
+      lastPage: 0,
+      temp: blob,
+    });
+  };
+
   // A file from the device is worked on without being added to the library.
   const device = async (files: FileList | null) => {
     const file = files?.[0];
     if (!file) return;
+    const name = file.name.replace(/\.pdf$/i, '');
     setReading(true);
     setError(null);
     try {
       const pages = await pageCount(file);
-      const now = Date.now();
-      onPick({
-        id: `temp-${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-        name: file.name.replace(/\.pdf$/i, ''),
-        size: file.size,
-        pages,
-        addedAt: now,
-        openedAt: now,
-        lastPage: 0,
-        temp: file,
-      });
+      finishPick(name, file.size, pages, file);
     } catch (err) {
-      setError(errorText(err));
       setReading(false);
+      if (err instanceof PdfPasswordError) {
+        setLocked({ file, name });
+        return;
+      }
+      setError(errorText(err));
     }
   };
+
+  const unlock = async (password: string) => {
+    if (!locked) return;
+    setLocked((cur) => (cur ? { ...cur, busy: true, error: null } : null));
+    try {
+      const { bytes, pages } = await decryptPdf(locked.file, password, `“${locked.name}”`);
+      const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
+      setLocked(null);
+      finishPick(locked.name, blob.size, pages, blob);
+    } catch (err) {
+      setLocked((cur) => (cur ? { ...cur, busy: false, error: errorText(err) } : null));
+    }
+  };
+
   return (
     <Shell title={meta.title} subtitle={t('Choose a document')} color={meta.color} onClose={onClose}>
       {reading && <Busy label={t('Reading the file…')} />}
+      {locked && (
+        <PasswordAsk
+          name={locked.name}
+          error={locked.error}
+          busy={locked.busy}
+          onSubmit={(pw) => void unlock(pw)}
+          onCancel={() => setLocked(null)}
+        />
+      )}
       {error && <Notice>{error}</Notice>}
       <button className={`chip-button pick-device pick-top${ctx.guest ? ' pick-big' : ''}`} onClick={() => input.current?.click()}>
         <UploadIcon /> {t('Choose a PDF from this device')}

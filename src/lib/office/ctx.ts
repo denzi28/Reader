@@ -1,5 +1,5 @@
 // What a conversion works with: the PDF being built, its fonts, and a way to bring pictures in.
-import { PDFDocument, type PDFImage } from 'pdf-lib';
+import { PDFDocument, type PDFImage } from '@cantoo/pdf-lib';
 import { FontBook } from './fonts';
 
 export interface Embedded {

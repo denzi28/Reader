@@ -2,7 +2,7 @@
 // so real font files are embedded: small, renamed copies of Carlito, Liberation Serif and Liberation
 // Mono (free, metric-compatible with Calibri, Times New Roman and Courier New; see public/fonts and
 // scripts/make-office-fonts.py). They are fetched from the app when first needed.
-import type { PDFDocument, PDFFont } from 'pdf-lib';
+import type { PDFDocument, PDFFont } from '@cantoo/pdf-lib';
 
 export type Family = 'sans' | 'serif' | 'mono';
 

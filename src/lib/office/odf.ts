@@ -1,5 +1,5 @@
 // OpenDocument (LibreOffice, Google Docs exports): text (.odt), spreadsheets (.ods), presentations (.odp).
-import { rgb } from 'pdf-lib';
+import { rgb } from '@cantoo/pdf-lib';
 import { BLACK, hex, WHITE, type RGB } from './color';
 import type { Ctx } from './ctx';
 import { familyOf, type Family } from './fonts';
@@ -220,7 +220,7 @@ function paraOf(el: El, env: Env, over: Partial<Para> = {}): Para {
   });
 }
 
-async function imageOf(frame: El, env: Env): Promise<{ image: import('pdf-lib').PDFImage; w: number; h: number } | null> {
+async function imageOf(frame: El, env: Env): Promise<{ image: import('@cantoo/pdf-lib').PDFImage; w: number; h: number } | null> {
   const img = kid(frame, 'image');
   const href = at(img, 'href');
   const bytes = href ? env.pack.bytes(href.replace(/^\.\//, '')) : undefined;

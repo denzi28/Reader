@@ -26,8 +26,8 @@ async function noteImage(s: Stroke, width: number): Promise<{ bytes: Uint8Array;
 
 /** The PDF with every stroke and typed note drawn onto its page. */
 export async function pdfWithNotes(file: Blob, ink: DocInk): Promise<Uint8Array> {
-  const { PDFDocument, rgb, degrees } = await import('pdf-lib');
-  const doc = await PDFDocument.load(await file.arrayBuffer(), { updateMetadata: false });
+  const { PDFDocument, rgb, degrees } = await import('@cantoo/pdf-lib');
+  const doc = await PDFDocument.load(await file.arrayBuffer(), { updateMetadata: false, password: '' });
   const pages = doc.getPages();
   for (const [key, strokes] of Object.entries(ink)) {
     const page = pages[Number(key)];

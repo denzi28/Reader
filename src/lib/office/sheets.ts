@@ -1,7 +1,7 @@
 // Drawing spreadsheets: each sheet's cells as a table with a light grid. Wide sheets go landscape,
 // shrink a little, and are split by columns if they still do not fit. Every spreadsheet format
 // (Excel, OpenDocument, old .xls, CSV) is first turned into these grids.
-import { rgb } from 'pdf-lib';
+import { rgb } from '@cantoo/pdf-lib';
 import { BLACK, type RGB } from './color';
 import type { Ctx } from './ctx';
 import { defaultPara, paraAtoms, type Atom, type Para } from './render';

@@ -1,7 +1,7 @@
 // Turns paragraphs, pictures and tables into placed lines on PDF pages.
 // Everything is first measured into "atoms" (a line, a picture) that know their height and
 // how to draw themselves; a Pager then fills pages with them, starting a new page when needed.
-import { type PDFImage, type PDFPage, rgb } from 'pdf-lib';
+import { type PDFImage, type PDFPage, rgb } from '@cantoo/pdf-lib';
 import { BLACK, type RGB } from './color';
 import type { Face, Family, FontBook } from './fonts';
 

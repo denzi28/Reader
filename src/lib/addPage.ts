@@ -8,8 +8,8 @@ import { getDocFile, getMeta, markPdfChanged, patchMeta, putDocFile } from './st
 export async function addPage(id: string): Promise<number> {
   const [meta, file] = await Promise.all([getMeta(id), getDocFile(id)]);
   if (!meta || !file) throw new Error(t('This note is not on this device.'));
-  const { PDFDocument } = await import('pdf-lib');
-  const doc = await PDFDocument.load(await file.arrayBuffer(), { updateMetadata: false });
+  const { PDFDocument } = await import('@cantoo/pdf-lib');
+  const doc = await PDFDocument.load(await file.arrayBuffer(), { updateMetadata: false, password: '' });
   // The new page is a copy of the last: the same paper, and no notes (those live apart from the file).
   const [copy] = await doc.copyPages(doc, [doc.getPageCount() - 1]);
   doc.addPage(copy);

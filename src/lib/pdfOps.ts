@@ -1,22 +1,53 @@
-// PDF editing that runs entirely on the device (pdf-lib): merge, split, crop
+// PDF editing that runs entirely on the device (@cantoo/pdf-lib): merge, split, crop
 // and page edits. Every function takes PDF bytes (or Blobs) and returns bytes.
-import { degrees, PDFDocument } from 'pdf-lib';
+import { degrees, PDFDocument } from '@cantoo/pdf-lib';
 import { t } from './i18n';
 
 export class PdfOpError extends Error {}
 
-async function load(source: Blob | Uint8Array | ArrayBuffer, name = t('This PDF')) {
+export class PdfPasswordError extends PdfOpError {
+  readonly wrong: boolean;
+  readonly sourceIndex?: number;
+  constructor(message: string, wrong = false, sourceIndex?: number) {
+    super(message);
+    this.wrong = wrong;
+    this.sourceIndex = sourceIndex;
+  }
+}
+
+async function load(source: Blob | Uint8Array | ArrayBuffer, name = t('This PDF'), password = '') {
   const bytes = source instanceof Blob ? new Uint8Array(await source.arrayBuffer()) : new Uint8Array(source);
   try {
-    return await PDFDocument.load(bytes, { updateMetadata: false });
+    return await PDFDocument.load(bytes, { updateMetadata: false, password });
   } catch (err) {
     const text = err instanceof Error ? `${err.name} ${err.message}` : '';
-    if (/encrypt/i.test(text)) throw new PdfOpError(t('{name} is password-protected. Remove the password first.', { name }));
+    if (/needs password|password incorrect/i.test(text)) {
+      const wrong = Boolean(password);
+      throw new PdfPasswordError(
+        wrong
+          ? t('That password did not open {name}.', { name })
+          : t('{name} needs a password to open.', { name }),
+        wrong,
+      );
+    }
+    if (/encrypt|crypto/i.test(text)) {
+      throw new PdfOpError(t('{name} uses an encryption type that cannot be opened here.', { name }));
+    }
     throw new PdfOpError(t('{name} could not be read. It may be damaged.', { name }));
   }
 }
 
 const finish = (doc: PDFDocument) => doc.save({ useObjectStreams: true });
+
+/** Unlocks a password-protected PDF into a clean unencrypted copy. */
+export async function decryptPdf(
+  source: Blob | Uint8Array | ArrayBuffer,
+  password: string,
+  name = t('This PDF'),
+): Promise<{ bytes: Uint8Array; pages: number }> {
+  const doc = await load(source, name, password);
+  return { bytes: await finish(doc), pages: doc.getPageCount() };
+}
 
 /** "1-3, 5, 8-" -> [[0,1,2],[4],[7..max-1]]; throws a readable error. */
 export function parseRanges(text: string, pages: number): number[][] {
@@ -44,14 +75,20 @@ export function parseRanges(text: string, pages: number): number[][] {
 
 /** Joins documents in the order given. */
 export async function mergePdfs(
-  sources: { blob: Blob; name: string }[],
+  sources: { blob: Blob; name: string; password?: string }[],
   onProgress?: (done: number, total: number) => void,
 ): Promise<{ bytes: Uint8Array; counts: number[] }> {
   if (sources.length < 2) throw new PdfOpError(t('Choose at least two documents to merge.'));
   const out = await PDFDocument.create();
   const counts: number[] = [];
   for (const [i, s] of sources.entries()) {
-    const doc = await load(s.blob, `“${s.name}”`);
+    let doc: PDFDocument;
+    try {
+      doc = await load(s.blob, `“${s.name}”`, s.password ?? '');
+    } catch (err) {
+      if (err instanceof PdfPasswordError) throw new PdfPasswordError(err.message, err.wrong, i);
+      throw err;
+    }
     const pages = await out.copyPages(doc, doc.getPageIndices());
     pages.forEach((p) => out.addPage(p));
     counts.push(pages.length);
@@ -65,8 +102,9 @@ export async function splitPdf(
   blob: Blob,
   groups: number[][],
   onProgress?: (done: number, total: number) => void,
+  password = '',
 ): Promise<Uint8Array[]> {
-  const src = await load(blob);
+  const src = await load(blob, undefined, password);
   const results: Uint8Array[] = [];
   for (const [i, group] of groups.entries()) {
     const out = await PDFDocument.create();
@@ -87,8 +125,8 @@ export interface Margins {
 }
 
 /** Crops the chosen pages (all when `only` is empty), keeping the content in place. */
-export async function cropPdf(blob: Blob, m: Margins, only?: Set<number>): Promise<Uint8Array> {
-  const doc = await load(blob);
+export async function cropPdf(blob: Blob, m: Margins, only?: Set<number>, password = ''): Promise<Uint8Array> {
+  const doc = await load(blob, undefined, password);
   doc.getPages().forEach((page, i) => {
     if (only && only.size && !only.has(i)) return;
     const box = page.getCropBox();
@@ -117,9 +155,9 @@ export interface PageStep {
 }
 
 /** Builds a document from the steps: reordered, rotated, repeated or blank pages. */
-export async function arrangePdf(blob: Blob, steps: PageStep[]): Promise<Uint8Array> {
+export async function arrangePdf(blob: Blob, steps: PageStep[], password = ''): Promise<Uint8Array> {
   if (!steps.length) throw new PdfOpError(t('A document needs at least one page.'));
-  const src = await load(blob);
+  const src = await load(blob, undefined, password);
   const out = await PDFDocument.create();
   const wanted = [...new Set(steps.flatMap((s) => (s.from === null ? [] : [s.from])))];
   const copied = new Map<number, Awaited<ReturnType<typeof out.copyPages>>[number][]>();
@@ -148,6 +186,6 @@ export async function arrangePdf(blob: Blob, steps: PageStep[]): Promise<Uint8Ar
 }
 
 /** Page count and first-page size of a PDF (cheap check before an operation). */
-export async function pageCount(blob: Blob): Promise<number> {
-  return (await load(blob)).getPageCount();
+export async function pageCount(blob: Blob, password = ''): Promise<number> {
+  return (await load(blob, undefined, password)).getPageCount();
 }

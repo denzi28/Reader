@@ -480,8 +480,8 @@ async function syncCover(t: string, s: Staged) {
 }
 
 async function pageCountOf(blob: Blob): Promise<number> {
-  const { PDFDocument } = await import('pdf-lib');
-  return (await PDFDocument.load(await blob.arrayBuffer(), { updateMetadata: false })).getPageCount();
+  const { PDFDocument } = await import('@cantoo/pdf-lib');
+  return (await PDFDocument.load(await blob.arrayBuffer(), { updateMetadata: false, password: '' })).getPageCount();
 }
 
 /** Takes another device's longer PDF as this one's, and makes the record say so. */

@@ -3,9 +3,9 @@ import { t } from '../lib/i18n';
 import { cropChange, type PageMove } from '../lib/carryNotes';
 import { pageSize } from '../lib/pdf';
 import { loadInk } from '../lib/storage';
-import { cropPdf, type Margins, parseRanges } from '../lib/pdfOps';
+import { cropPdf, type Margins, parseRanges, PdfPasswordError } from '../lib/pdfOps';
 import { BackIcon, ArrowIcon } from './icons';
-import { BigFileNotice, Busy, drawPage, errorText, fileOf, Notice, PickOne, plural, Shell, usePdf, type ToolContext, type ToolDoc } from './toolKit';
+import { BigFileNotice, Busy, drawPage, errorText, fileOf, Notice, PasswordAsk, PickOne, plural, Shell, usePdf, type ToolContext, type ToolDoc } from './toolKit';
 
 const MIN = 0.08; // the crop keeps at least this much of the page, each way
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -25,6 +25,7 @@ function CropEditor({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: Tool
   const [rangeText, setRangeText] = useState('');
   const [busy, setBusy] = useState<{ label: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [locked, setLocked] = useState<{ error?: string | null; busy?: boolean } | null>(null);
   const [drawn, setDrawn] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
   const stage = useRef<HTMLDivElement>(null);
@@ -109,11 +110,12 @@ function CropEditor({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: Tool
   }, [scope, rangeText, doc.pages]);
   const count = scope === 'all' ? doc.pages : only.set!.size;
 
-  const run = async () => {
+  const run = async (password = '') => {
     setError(null);
-    setBusy({ label: t('Cropping…') });
+    if (!password) setBusy({ label: t('Cropping…') });
     try {
-      const bytes = await cropPdf(await fileOf(doc), m, only.set);
+      const bytes = await cropPdf(await fileOf(doc), m, only.set, password);
+      setLocked(null);
       // Where each mark of the original lands on the cut pages, in case the notes are brought along.
       const moves: PageMove[] = [];
       if (pdf && !doc.temp) {
@@ -130,8 +132,13 @@ function CropEditor({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: Tool
         outputs: [{ name: t('{name} (cropped)', { name: doc.name }), bytes, pages: doc.pages, folder: ctx.folderOf(doc), sources: moves.length ? [{ docId: doc.id, moves }] : [] }],
       });
     } catch (err) {
-      setError(errorText(err));
       setBusy(null);
+      if (err instanceof PdfPasswordError) {
+        setLocked({ error: err.wrong ? err.message : null, busy: false });
+        return;
+      }
+      setLocked(null);
+      setError(errorText(err));
     }
   };
 
@@ -145,6 +152,18 @@ function CropEditor({ ctx, doc, onBack, onClose }: { ctx: ToolContext; doc: Tool
       </button>}>
       <BigFileNotice bytes={doc.size} />
       {busy && <Busy label={busy.label} />}
+      {locked && (
+        <PasswordAsk
+          name={doc.name}
+          error={locked.error}
+          busy={locked.busy}
+          onSubmit={(pw) => {
+            setLocked({ busy: true, error: null });
+            void run(pw);
+          }}
+          onCancel={() => setLocked(null)}
+        />
+      )}
       {(error || loadError) && <Notice>{error ?? loadError}</Notice>}
 
       <div className="crop-pager">

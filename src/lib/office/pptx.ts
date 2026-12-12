@@ -1,7 +1,7 @@
 // PowerPoint (.pptx) → PDF: one page per slide, shapes where the slide puts them: text (with the
 // sizes, colours and bullets that come down from the layout and master), pictures, tables,
 // simple shapes and lines.
-import { rgb, type PDFPage } from 'pdf-lib';
+import { rgb, type PDFPage } from '@cantoo/pdf-lib';
 import { adjust, BLACK, hex, WHITE, type RGB } from './color';
 import type { Ctx } from './ctx';
 import { familyOf, type Family } from './fonts';
