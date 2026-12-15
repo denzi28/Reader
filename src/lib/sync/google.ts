@@ -11,6 +11,7 @@ import { t as tl } from '../i18n';
 const CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined;
 const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 const TOKEN_KEY = 'reader.drive.token';
+const MODE_KEY = 'reader.auth.mode';
 
 /** False when the build has no Google client ID, so sync is hidden. */
 export const syncConfigured = Boolean(CLIENT_ID);
@@ -22,7 +23,19 @@ export interface Account {
   picture?: string;
 }
 
-let mode: AuthMode = 'browser';
+function readMode(): AuthMode {
+  try {
+    return localStorage.getItem(MODE_KEY) === 'server' ? 'server' : 'browser';
+  } catch {
+    return 'browser';
+  }
+}
+function writeMode(m: AuthMode) {
+  try { localStorage.setItem(MODE_KEY, m); } catch { /* ignore */ }
+}
+
+let mode: AuthMode = typeof localStorage === 'undefined' ? 'browser' : readMode();
+let modeConfirmed = false;
 
 /** An abort signal that fires after `ms` (AbortSignal.timeout is too new for some phones). */
 function timeout(ms: number) {
@@ -31,23 +44,28 @@ function timeout(ms: number) {
   return ctl.signal;
 }
 export const authMode = () => mode;
+export const authModeConfirmed = () => modeConfirmed;
 
 /** Finds out which sign-in is available and, for "server", who is signed in. */
-export async function initAuth(): Promise<{ mode: AuthMode; account: Account | null }> {
+export async function initAuth(): Promise<{ mode: AuthMode; account: Account | null; reached: boolean }> {
   if (CLIENT_ID) {
     try {
       const res = await fetch('/api/auth/status', { credentials: 'same-origin', signal: timeout(10_000) });
       if (res.ok) {
         const body = (await res.json()) as { configured: boolean; user: Account | null };
+        modeConfirmed = true;
         if (body.configured) {
           mode = 'server';
-          return { mode, account: body.user };
+          writeMode('server');
+          return { mode, account: body.user, reached: true };
         }
+        mode = 'browser';
+        writeMode('browser');
+        return { mode, account: null, reached: true };
       }
-    } catch { /* offline, or no server: fall back to the popup */ }
+    } catch { /* offline, or transient error: keep remembered mode instead of downgrading */ }
   }
-  mode = 'browser';
-  return { mode, account: null };
+  return { mode, account: null, reached: false };
 }
 
 /** Server mode: go to Google's sign-in page; it comes back to the app. */
@@ -71,7 +89,9 @@ export async function signOutEverywhere() {
  */
 export async function getAccessToken(): Promise<string | null> {
   const t = currentToken();
-  if (t || mode === 'browser') return t;
+  if (t) return t;
+  if (!modeConfirmed && CLIENT_ID) await initAuth();
+  if (mode === 'browser') return null;
   const res = await fetch('/api/auth/token', {
     method: 'POST',
     credentials: 'same-origin',

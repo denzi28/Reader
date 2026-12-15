@@ -136,6 +136,7 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
                 </div>
               )}
               {Boolean(lib.skipped) && <p className="share-warn">{t('{what} did not fit in {max} and are not shared.', { what: count(lib.skipped!, 'document', 'documents'), max: sizeText(LIBRARY_LIMIT) })}</p>}
+              {Boolean(lib.failed) && <p className="share-warn">{t('{what} could not be sent. Tap Send now to try again.', { what: count(lib.failed!, 'document', 'documents') })}</p>}
               <div className="share-links">
                 <button disabled={Boolean(sending)} onClick={sendLibrary}><SyncIcon />{t('Send now')}</button>
                 <button onClick={async () => {
@@ -167,7 +168,7 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
   );
 
   const followCard = (f: Follow) => {
-    const inIt = f.folder ? docs.filter((d) => d.folder === f.folder && !d.attached) : [];
+    const inIt = docs.filter((d) => !d.attached && ((f.folder && d.folder === f.folder) || Boolean(f.seen[d.id])));
     const open = () => {
       if (!f.folder) return;
       clearUnseen(f.code);
@@ -186,6 +187,7 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
           {inIt.length > 0 && <span className="hub-covers">{inIt.slice(0, 4).map((d) => <span key={d.id} className="hub-cover"><Cover meta={d} /></span>)}</span>}
           <span className="hub-badges">
             {f.ended && <span className="warn">{t('This code no longer works')}</span>}
+            {!f.ended && Boolean(f.failed) && <span className="warn">{count(f.failed!, 'document could not be downloaded', 'documents could not be downloaded')}</span>}
             {!f.ended && Boolean(f.unseen?.docs) && <span className="new">{count(f.unseen!.docs, 'new document', 'new documents')}</span>}
             {!f.ended && Boolean(f.unseen?.notes) && <span className="new">{count(f.unseen!.notes, 'document with new notes', 'documents with new notes')}</span>}
             {!f.ended && f.collab && <span>{t('Both ways')}</span>}
@@ -202,8 +204,8 @@ export function SharePage({ phone, docs, onEnterCode, onOpenFolder }: {
     <section className="hub-card" aria-label={t('Libraries you follow')}>
       <div className="hub-row">
         <h3 className="hub-label">{t('Libraries you follow')}</h3>
-        {follows.some((f) => !f.ended) && (
-          <div className="share-links"><button onClick={() => void run(t('Looking for anything new…'), checkFollows)}><SyncIcon />{t('Look for new things now')}</button></div>
+        {follows.length > 0 && (
+          <div className="share-links"><button onClick={() => void run(t('Looking for anything new…'), () => checkFollows({ force: true }))}><SyncIcon />{t('Look for new things now')}</button></div>
         )}
       </div>
       {follows.length ? <ul className="hub-follows">{follows.map(followCard)}</ul> : (

@@ -55,7 +55,6 @@ export default function PdfTools({ tool, docs, folderOf, onClose, signedIn, gues
 }
 
 // ---- the finished PDFs: download them, and choose whether to keep them --------------------------
-const LOCAL_KEY = 'reader.tools.local';
 const size = (bytes: number) => (bytes > 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`);
 
 function saveFile(blob: Blob, name: string) {
@@ -95,14 +94,9 @@ function Ready({ tool, finished, signedIn, guest, onClose, onChanged, onOpen }: 
   const [error, setError] = useState<string | null>(null);
   const [declined, setDeclined] = useState(false);
   const [marks, setMarks] = useState(0);
-  const [localOn, setLocalOn] = useState(() => {
-    try { return localStorage.getItem(LOCAL_KEY) === '1'; } catch { return false; }
-  });
+  const [localOn, setLocalOn] = useState(false);
   const localOnly = signedIn && localOn;
-  const setLocal = (v: boolean) => {
-    setLocalOn(v);
-    try { localStorage.setItem(LOCAL_KEY, v ? '1' : '0'); } catch { /* ignore */ }
-  };
+  const setLocal = (v: boolean) => setLocalOn(v);
   const many = rows.length > 1;
   const unsaved = rows.filter((r) => !r.saved);
   

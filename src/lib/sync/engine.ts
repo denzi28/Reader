@@ -19,6 +19,7 @@ import * as drive from './drive';
 import {
   type Account,
   authMode,
+  authModeConfirmed,
   forgetToken,
   getAccessToken,
   initAuth,
@@ -49,6 +50,7 @@ export interface SyncStatus {
 
 const ACCOUNT_KEY = 'reader.drive.account';
 const FOLDERS_FILE = 'folders.json';
+const FOLLOWS_FILE = 'follows.json';
 const NAME = /^(meta|ink|pdf|thumb)-([A-Za-z0-9]+)\.(json|pdf|jpg)$/;
 type Kind = 'meta' | 'ink' | 'pdf' | 'thumb';
 interface Group {
@@ -153,19 +155,25 @@ interface Task {
   run: (add: (task: Task) => void) => Promise<void>;
 }
 
+function isFatalSyncError(err: unknown) {
+  return err instanceof drive.CancelledError || err instanceof drive.AuthError || (typeof navigator !== 'undefined' && !navigator.onLine);
+}
+
 /**
  * Runs tasks `limit` at a time, the most urgent first; a task can add more.
- * Stops starting new ones after a failure, and rejects with it.
+ * Fatal errors (auth, cancel, offline) stop the batch; a single document error
+ * is recorded while the rest keep syncing so one bad file never blocks the shelf.
  */
 function runTasks(initial: Task[], limit: number) {
   const queue = [...initial];
   let active = 0;
-  let failed = false;
-  return new Promise<void>((resolve, reject) => {
+  let aborted = false;
+  let firstError: unknown = null;
+  return new Promise<unknown>((resolve, reject) => {
     const add = (task: Task) => queue.push(task);
     const pump = () => {
-      if (failed) return;
-      if (!queue.length && !active) return resolve();
+      if (aborted) return;
+      if (!queue.length && !active) return resolve(firstError);
       while (active < limit && queue.length) {
         let best = 0;
         for (let i = 1; i < queue.length; i++) if (queue[i].priority < queue[best].priority) best = i;
@@ -173,7 +181,17 @@ function runTasks(initial: Task[], limit: number) {
         active++;
         task.run(add).then(
           () => { active--; pump(); },
-          (err) => { failed = true; reject(err); },
+          (err) => {
+            active--;
+            if (isFatalSyncError(err)) {
+              aborted = true;
+              reject(err);
+              return;
+            }
+            console.warn('Sync item failed (continuing with remaining documents):', err);
+            firstError ??= err;
+            pump();
+          },
         );
       }
     };
@@ -222,8 +240,12 @@ function fail(err: unknown) {
     needReauth();
   } else if (!navigator.onLine || err instanceof TypeError) {
     setStatus({ state: 'offline', message: tl('Offline. Changes will sync when you are back online.') });
+    clearTimeout(retryTimer);
+    retryTimer = window.setTimeout(() => void syncAll({ auto: true }), 30_000);
   } else {
     setStatus({ state: 'error', message: err instanceof Error ? err.message : tl('Sync failed.') });
+    clearTimeout(retryTimer);
+    retryTimer = window.setTimeout(() => void syncAll({ auto: true }), 30_000);
   }
 }
 
@@ -257,6 +279,7 @@ async function token(): Promise<string | null> {
 
 function synced() {
   authRetried = false;
+  clearTimeout(retryTimer);
   setStatus({ state: 'idle', lastSyncedAt: Date.now(), message: undefined });
   try { localStorage.setItem(LAST_SYNC_KEY, String(Date.now())); } catch { /* ignore */ }
 }
@@ -535,7 +558,7 @@ async function syncContent(t: string, s: Staged) {
           // Words typed on two devices: what was typed here stays, and the other version is kept as a note of its own.
           const { keepOtherVersion } = await import('../typedNote');
           await keepOtherVersion(id, await remote.text(), await file.text());
-        } else if ((await pageCountOf(remote)) >= (await pageCountOf(file))) {
+        } else if ((await pageCountOf(remote).catch(() => 0)) >= (await pageCountOf(file).catch(() => 0))) {
           await adoptRemotePdf(id, remote);
           rec.pdfSeen = g.pdf.modifiedTime;
           send = false;
@@ -617,6 +640,58 @@ async function syncFolders(t: string, files: drive.RemoteFile[]) {
   await storage.putSyncRecord('folders', rec);
 }
 
+/** Keeps followed library codes in step across this person's devices via Drive. */
+async function syncFollows(t: string, files: drive.RemoteFile[]) {
+  const { mergeFollowLog, followsAhead, latestFollowChange, getFollowLog, checkFollows } = await import('../share');
+  const copies = files
+    .filter((f) => f.name === FOLLOWS_FILE)
+    .sort((a, b) => (a.modifiedTime < b.modifiedTime ? 1 : -1));
+  const [main, ...dupes] = copies;
+  const rec = await storage.getSyncRecord('follows');
+  let remote: ReturnType<typeof getFollowLog> | null = null;
+  let pulled = false;
+  if (main && (dupes.length > 0 || main.modifiedTime !== rec.metaSeen)) {
+    remote = {};
+    for (const f of copies) {
+      const part = await drive.downloadJson<ReturnType<typeof getFollowLog>>(t, f.id).catch(() => ({}));
+      for (const [code, entry] of Object.entries(part)) {
+        if (!entry || typeof entry.updatedAt !== 'number') continue;
+        if (!remote[code] || entry.updatedAt > remote[code].updatedAt) remote[code] = entry;
+      }
+    }
+    rec.metaSeen = main.modifiedTime;
+    pulled = mergeFollowLog(remote);
+  }
+  const local = getFollowLog();
+  const upload = remote
+    ? dupes.length > 0 || followsAhead(local, remote)
+    : main
+      ? latestFollowChange(local) > (rec.metaPushed ?? 0)
+      : Object.keys(local).length > 0;
+  if (upload) {
+    const f = await putJson(t, main, FOLLOWS_FILE, local);
+    rec.metaSeen = f.modifiedTime;
+  }
+  for (const d of dupes) await drive.deleteFile(t, d.id);
+  rec.metaPushed = latestFollowChange(local);
+  await storage.putSyncRecord('follows', rec);
+  if (pulled) void checkFollows({ force: true }).catch(() => undefined);
+}
+
+/** Sends the updated followed-libraries list to Drive (called after follow/unfollow). */
+export function syncFollowList() {
+  return exclusive(async () => {
+    if (!status.connected) return;
+    try {
+      const t = await token();
+      if (!t) return;
+      await syncFollows(t, await drive.listFiles(t, 'follows'));
+    } catch (err) {
+      console.warn('Sync follows failed:', err);
+    }
+  });
+}
+
 /** Brings just the folder list up to date. */
 function syncFolderList() {
   return exclusive(async () => {
@@ -661,6 +736,7 @@ export function syncAll(options: { auto?: boolean } = {}) {
       setStatus({ state: 'syncing', message: undefined });
       const files = await drive.listFiles(t);
       await syncFolders(t, files);
+      await syncFollows(t, files).catch((err) => console.warn('Sync follows failed:', err));
       const groups = groupFiles(files);
       // Documents kept on this device only are left out of syncing altogether.
       const all = await storage.listAllMeta();
@@ -681,9 +757,10 @@ export function syncAll(options: { auto?: boolean } = {}) {
           add({ priority: 2, run: async () => { if (status.connected) await syncContent(t, s); } });
         },
       }));
-      await runTasks(steps, 12);
+      const partialError = await runTasks(steps, 6);
       if (!status.connected) return;
-      synced();
+      if (partialError) fail(partialError);
+      else synced();
     } catch (err) {
       fail(err);
     }
@@ -794,22 +871,9 @@ function syncAllSoon() {
 }
 
 if (typeof window !== 'undefined' && syncConfigured) {
-  let planAt = Date.now();
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') return;
-    // The plan is asked for again now and then (a purchase made in the app, the trial ending).
-    if (status.connected && Date.now() - planAt > 20 * 60_000) { planAt = Date.now(); void refreshPlan(); }
-    syncAllSoon();
-  });
-  window.addEventListener('online', () => {
-    lastAll = 0;
-    syncAllSoon();
-  });
-  window.setInterval(() => {
-    if (document.visibilityState === 'visible') syncAllSoon();
-  }, 120_000);
-  void initAuth().then(async ({ mode, account }) => {
-    if (mode === 'server') {
+  const applyAuth = async () => {
+    const { mode, account, reached } = await initAuth();
+    if (reached && mode === 'server') {
       // The session cookie is the truth: signed in there means signed in here.
       await enterAccount(account);
       writeAccount(account);
@@ -826,5 +890,22 @@ if (typeof window !== 'undefined' && syncConfigured) {
     }
     if (account) await refreshPlan();
     syncAllSoon(); // start-up sync, if signed in
+  };
+  let planAt = Date.now();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (!authModeConfirmed()) { void applyAuth(); return; }
+    // The plan is asked for again now and then (a purchase made in the app, the trial ending).
+    if (status.connected && Date.now() - planAt > 20 * 60_000) { planAt = Date.now(); void refreshPlan(); }
+    syncAllSoon();
   });
+  window.addEventListener('online', () => {
+    lastAll = 0;
+    if (!authModeConfirmed()) { void applyAuth(); return; }
+    syncAllSoon();
+  });
+  window.setInterval(() => {
+    if (document.visibilityState === 'visible') syncAllSoon();
+  }, 120_000);
+  void applyAuth();
 }

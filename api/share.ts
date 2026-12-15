@@ -335,7 +335,7 @@ const r2Store: Store = {
     throw new Error('not with r2');
   },
   async uploadUrl(pathname) {
-    setupDone ??= r2Setup().catch((err) => { setupDone = null; console.error('share/r2: setup failed', err); });
+    await (setupDone ??= r2Setup().catch((err) => { setupDone = null; console.error('share/r2: setup failed', err); }));
     const key = freshKey(pathname);
     const signed = await r2Sign('PUT', r2Url(key, '?X-Amz-Expires=3600'), {}, true);
     return { ref: `r2:${key}`, url: signed.url.toString() };
@@ -701,7 +701,7 @@ async function shareDoc(request: Request) {
 async function getShare(request: Request) {
   const code = cleanCode(new URL(request.url).searchParams.get('code'));
   if (!code) return json({ error: 'not_found' }, 404);
-  const m = await readManifest(code, true);
+  const m = await readManifest(code, false);
   if (!m) return json({ error: 'not_found' }, 404);
   // Files in R2 are fetched through signed addresses that work for a while.
   const items = await Promise.all(m.items.map(async (i) => ({

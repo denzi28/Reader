@@ -146,7 +146,8 @@ async function download(url: string) {
   } catch {
     throw new ShareError('offline', explain('offline'));
   }
-  if (!res.ok) throw new ShareError('not_found', t('A file in this share is no longer there.'));
+  if (res.status === 404 || res.status === 410) throw new ShareError('file_missing', t('A file in this share is no longer there.'));
+  if (!res.ok) throw new ShareError('unavailable', explain(`file_${res.status}`));
   return res.blob();
 }
 
@@ -373,9 +374,24 @@ export interface Follow {
   unseen?: { docs: number; notes: number };
   /** Counted among the owner's followers (by the server, without names). */
   registered?: boolean;
+  /** How many documents failed to download on the last check (retried next time). */
+  failed?: number;
+  /** Why the last check had trouble, if any. */
+  lastError?: string;
 }
 
+/** Synced across a person's own devices via Drive (follows.json), so following on PC also follows on phone. */
+export interface FollowLogEntry {
+  code: string;
+  by?: string;
+  since: number;
+  updatedAt: number;
+  unfollowed?: 1;
+}
+export type FollowLog = Record<string, FollowLogEntry>;
+
 const followsKey = () => `reader.follows.${currentSpace()}`;
+const followLogKey = () => `reader.followlog.${currentSpace()}`;
 export function getFollows(): Follow[] {
   try {
     return JSON.parse(localStorage.getItem(followsKey()) ?? '[]') as Follow[];
@@ -389,6 +405,73 @@ function putFollows(list: Follow[]) {
   } catch { /* full or blocked: it is only lost on this device */ }
   changed();
 }
+
+export function getFollowLog(): FollowLog {
+  let log: FollowLog = {};
+  try {
+    log = JSON.parse(localStorage.getItem(followLogKey()) ?? '{}') as FollowLog;
+  } catch {
+    log = {};
+  }
+  // Seed any follows created before follow-sync existed so other devices pick them up.
+  let seeded = false;
+  for (const f of getFollows()) {
+    if (!log[f.code]) {
+      log[f.code] = { code: f.code, by: f.by, since: f.since, updatedAt: f.since };
+      seeded = true;
+    }
+  }
+  if (seeded) {
+    try { localStorage.setItem(followLogKey(), JSON.stringify(log)); } catch { /* ignore */ }
+  }
+  return log;
+}
+
+function recordFollowLog(entry: FollowLogEntry) {
+  const log = getFollowLog();
+  log[entry.code] = entry;
+  try { localStorage.setItem(followLogKey(), JSON.stringify(log)); } catch { /* ignore */ }
+  void import('./sync/engine').then(({ syncFollowList }) => void syncFollowList());
+}
+
+/** Folds followed libraries from another of this person's devices into this one. True if anything changed. */
+export function mergeFollowLog(remote: FollowLog): boolean {
+  const local = getFollowLog();
+  let logChanged = false;
+  for (const [code, entry] of Object.entries(remote)) {
+    if (!entry || !cleanCode(code) || typeof entry.updatedAt !== 'number') continue;
+    if (!local[code] || entry.updatedAt > local[code].updatedAt) {
+      local[code] = { ...entry, code };
+      logChanged = true;
+    }
+  }
+  if (logChanged) {
+    try { localStorage.setItem(followLogKey(), JSON.stringify(local)); } catch { /* ignore */ }
+  }
+  const list = getFollows();
+  let followsChanged = false;
+  for (const entry of Object.values(local)) {
+    const idx = list.findIndex((f) => f.code === entry.code);
+    if (entry.unfollowed) {
+      if (idx >= 0) { list.splice(idx, 1); followsChanged = true; }
+    } else if (idx < 0) {
+      list.push({ code: entry.code, by: entry.by, since: entry.since, seen: {} });
+      followsChanged = true;
+    } else if (entry.by && !list[idx].by) {
+      list[idx].by = entry.by;
+      followsChanged = true;
+    }
+  }
+  if (followsChanged) putFollows(list);
+  return followsChanged;
+}
+
+export function followsAhead(local: FollowLog, remote: FollowLog) {
+  return Object.entries(local).some(([code, e]) => !remote[code] || e.updatedAt > remote[code].updatedAt);
+}
+
+export const latestFollowChange = (log: FollowLog) =>
+  Object.values(log).reduce((max, e) => Math.max(max, e.updatedAt), 0);
 
 /** Every document id that came from someone else's library (never shared on). */
 function followedIds() {
@@ -409,7 +492,7 @@ async function localFingerprint(meta: DocMeta) {
   return fingerprint(meta);
 }
 
-interface ReceiveResult { added: number; updated: number; ids: string[]; addedIds: string[]; inkIds: string[] }
+interface ReceiveResult { added: number; updated: number; failed: number; lastError?: string; ids: string[]; addedIds: string[]; inkIds: string[] }
 
 /**
  * Brings what a code holds into this library as the reader's own copies.
@@ -418,7 +501,7 @@ interface ReceiveResult { added: number; updated: number; ids: string[]; addedId
  */
 export async function receive(m: Manifest, options: { folder?: string; follow?: Follow; onProgress?: (p: Progress) => void } = {}): Promise<ReceiveResult> {
   const { follow, onProgress } = options;
-  const out: ReceiveResult = { added: 0, updated: 0, ids: [], addedIds: [], inkIds: [] };
+  const out: ReceiveResult = { added: 0, updated: 0, failed: 0, ids: [], addedIds: [], inkIds: [] };
   const inked: string[] = [];
   // Documents first, so the notes made for their pages find them.
   const items = [...m.items].sort((a, b) => Number(Boolean(a.attached)) - Number(Boolean(b.attached)));
@@ -426,48 +509,68 @@ export async function receive(m: Manifest, options: { folder?: string; follow?: 
   let done = 0;
   const one = async (item: ShareItem) => {
     const seen = follow?.seen[item.id];
-    let local = await getMeta(item.id);
-    let touched = false;
-    if (follow && seen && local?.deleted) { done += item.size + (item.inkSize ?? 0); return; } // removed here: stays removed
-    if (!local || local.deleted) {
-      const blob = await download(item.file);
-      await addReceived(item, blob, options.folder);
-      local = await getMeta(item.id);
-      out.added++;
-      out.addedIds.push(item.id);
-      touched = true;
-    } else if (follow && seen && item.fp && item.fp !== seen.fp && (await localFingerprint(local)) === seen.local) {
-      // Changed there, untouched here: take the new version.
-      const blob = await download(item.file);
-      await replaceFile(item, blob);
-      local = await getMeta(item.id);
-      out.updated++;
-      touched = true;
-    }
-    done += item.size;
-    onProgress?.({ done, total });
-    if (item.ink && (!seen || (item.inkAt ?? 0) > (seen.inkAt ?? 0))) {
-      const log = JSON.parse(await (await download(item.ink)).text()) as InkLog;
-      if (await mergeInk(item.id, log)) {
-        if (!touched) out.updated++;
+    const totalItem = item.size + (item.inkSize ?? 0);
+    let counted = 0;
+    const bump = (n: number) => {
+      done += n;
+      counted += n;
+      onProgress?.({ done, total });
+    };
+    try {
+      let local = await getMeta(item.id);
+      let touched = false;
+      if (follow && seen && local?.deleted) { bump(totalItem); return; } // removed here: stays removed
+      if (!local || local.deleted) {
+        const blob = await download(item.file);
+        await addReceived(item, blob, options.folder);
+        local = await getMeta(item.id);
+        out.added++;
+        out.addedIds.push(item.id);
         touched = true;
-        inked.push(item.id);
-        out.inkIds.push(item.id);
+      } else if (follow && seen && item.fp && item.fp !== seen.fp && (await localFingerprint(local)) === seen.local) {
+        // Changed there, untouched here: take the new version.
+        const blob = await download(item.file);
+        await replaceFile(item, blob);
+        local = await getMeta(item.id);
+        out.updated++;
+        touched = true;
+      } else if (follow && options.folder && !local.folder && !item.attached) {
+        // Already on the shelf without a folder: file it in the followed library's folder so it's easy to find.
+        await patchMeta(item.id, { folder: options.folder });
+        local = (await getMeta(item.id)) ?? local;
+        touched = true;
       }
+      bump(item.size);
+      if (item.ink && (!seen || (item.inkAt ?? 0) > (seen.inkAt ?? 0))) {
+        const log = JSON.parse(await (await download(item.ink)).text()) as InkLog;
+        if (await mergeInk(item.id, log)) {
+          if (!touched) out.updated++;
+          touched = true;
+          inked.push(item.id);
+          out.inkIds.push(item.id);
+        }
+      }
+      bump(item.inkSize ?? 0);
+      if (follow && local) follow.seen[item.id] = { fp: item.fp, inkAt: item.inkAt ?? seen?.inkAt, local: await localFingerprint(local) };
+      if (touched) out.ids.push(item.id);
+    } catch (err) {
+      if ((err instanceof ShareError && err.code === 'offline') || (err instanceof Error && err.name === 'PlanLimit')) throw err;
+      console.warn('share: could not receive item:', item.name, err);
+      out.failed++;
+      out.lastError ??= err instanceof Error ? err.message : undefined;
+      bump(totalItem - counted);
     }
-    done += item.inkSize ?? 0;
-    onProgress?.({ done, total });
-    if (follow && local) follow.seen[item.id] = { fp: item.fp, inkAt: item.inkAt ?? seen?.inkAt, local: await localFingerprint(local) };
-    if (touched) out.ids.push(item.id);
   };
   // A few at a time: the documents, then the notes made for their pages.
   await pool(items.filter((i) => !i.attached), 3, one);
   await pool(items.filter((i) => i.attached), 3, one);
   // Show it at once (no reload), and send it on to Drive (ink merged in doesn't announce itself).
-  void import('./sync/engine').then(({ syncDoc, announceArrivals }) => {
-    announceArrivals(out.ids, inked);
-    for (const id of out.ids) void syncDoc(id);
-  });
+  if (out.ids.length || inked.length) {
+    void import('./sync/engine').then(({ syncDoc, announceArrivals }) => {
+      announceArrivals(out.ids, inked);
+      for (const id of out.ids) void syncDoc(id);
+    });
+  }
   requestPersistence();
   return out;
 }
@@ -543,11 +646,14 @@ export async function follow(m: Manifest, onProgress?: (p: Progress) => void) {
   // The folder is made when the first document comes (a library still being sent may be empty).
   if (m.items.length) f.folder ??= await folderFor(m.by);
   const result = await receive(m, { folder: f.folder, follow: f, onProgress });
-  f.updated = m.updated;
+  if (!result.failed) f.updated = m.updated;
+  f.failed = result.failed || undefined;
+  f.lastError = result.failed ? result.lastError : undefined;
   f.checkedAt = Date.now();
   f.by = m.by ?? f.by;
   f.registered = true;
   putFollows(list);
+  recordFollowLog({ code: f.code, by: f.by, since: f.since, updatedAt: Date.now() });
   void registerFollow(f.code);
   logShare({ at: Date.now(), who: m.by, kind: 'followed', docs: [], incoming: false });
   return result;
@@ -564,7 +670,9 @@ export function followedFolder(folder: string): Follow | null {
 }
 
 export function unfollow(code: string) {
+  const prev = getFollows().find((f) => f.code === code);
   putFollows(getFollows().filter((f) => f.code !== code));
+  recordFollowLog({ code, by: prev?.by, since: prev?.since ?? Date.now(), updatedAt: Date.now(), unfollowed: 1 });
   void post('unfollow', { code }).catch(() => undefined);
 }
 
@@ -632,40 +740,73 @@ function rememberCode(c: MyCode) {
 
 let checking: Promise<number> | null = null;
 /** Looks for anything new in the followed libraries; returns how many documents changed. */
-export function checkFollows(): Promise<number> {
-  return (checking ??= (async () => {
+export function checkFollows(options: { force?: boolean; recheckEnded?: boolean } = {}): Promise<number> {
+  if (checking && !options.force) return checking;
+  const prev = checking;
+  let self: Promise<number>;
+  const run = async () => {
+    if (prev) await prev.catch(() => undefined);
     let n = 0;
+    let surfaceError: unknown = null;
     try {
       const list = getFollows();
       for (const f of list) {
-        if (f.ended) continue;
+        if (f.ended && !options.force && !options.recheckEnded) continue;
+        let m: Manifest;
         try {
-          const m = await fetchShare(f.code);
-          if (m.kind !== 'lib') continue;
-          f.checkedAt = Date.now();
-          f.collab = Boolean(m.collab);
-          if (!f.registered) { f.registered = true; void registerFollow(f.code); }
-          if (f.updated === m.updated) continue; // nothing new there
+          m = await fetchShare(f.code);
+        } catch (err) {
+          // Only a missing share code itself ends a follow (never a file download error).
+          if (err instanceof ShareError && err.code === 'not_found') {
+            f.ended = true;
+            f.lastError = undefined;
+          } else if (err instanceof ShareError && err.code === 'offline') {
+            if (options.force) surfaceError ??= err;
+            break;
+          } else {
+            f.lastError = err instanceof Error ? err.message : undefined;
+            if (options.force) surfaceError ??= err;
+          }
+          continue;
+        }
+        if (m.kind !== 'lib') continue;
+        f.ended = false;
+        f.checkedAt = Date.now();
+        f.collab = Boolean(m.collab);
+        f.by = m.by ?? f.by;
+        if (!f.registered) { f.registered = true; void registerFollow(f.code); }
+        const missingAny = m.items.some((i) => !f.seen[i.id]);
+        if (!options.force && f.updated === m.updated && !f.failed && !missingAny) continue; // nothing new there
+        try {
           if (m.items.length) f.folder ??= await folderFor(m.by);
           const r = await receive(m, { folder: f.folder, follow: f });
-          f.updated = m.updated;
+          f.failed = r.failed || undefined;
+          f.lastError = r.failed ? r.lastError : undefined;
+          if (!r.failed) f.updated = m.updated;
           n += r.added + r.updated;
-          f.by = m.by ?? f.by;
           noteArrivals(f, m, r);
           f.checkedAt = Date.now();
         } catch (err) {
-          if (err instanceof ShareError && err.code === 'not_found') f.ended = true;
-          else if (err instanceof ShareError && err.code === 'offline') break;
+          if (err instanceof ShareError && err.code === 'offline') {
+            if (options.force) surfaceError ??= err;
+            break;
+          }
+          f.lastError = err instanceof Error ? err.message : undefined;
+          if (options.force) surfaceError ??= err;
         }
       }
       putFollows(list);
     } finally {
-      checking = null;
+      if (checking === self) checking = null;
     }
     // Anything written here while away goes back to both-ways libraries.
     void sendBack().catch(() => undefined);
+    if (options.force && surfaceError) throw surfaceError;
     return n;
-  })());
+  };
+  self = run();
+  checking = self;
+  return self;
 }
 
 // ---- both ways: notes go back to the owner, and come in from followers ----------
@@ -830,6 +971,8 @@ interface LibraryState {
   collab?: boolean;
   /** How many people follow it (no names). */
   followers?: number;
+  /** How many documents could not be uploaded on the last send. */
+  failed?: number;
 }
 
 const libKey = () => `reader.libshare.${currentSpace()}`;
@@ -884,12 +1027,9 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
   return (publishing ??= (async () => {
     const gen = generation;
     try {
-      // On its own, a send first asks what the list holds now: another of the person's
-      // devices may have sent (or stopped sharing) meanwhile.
-      if (options.onlyIfChanged) {
-        const now = await refreshLibrary();
-        if (!now.code) return { code: null, items: [], updated: null };
-      }
+      // Always ask the server what the list holds now (store kind, items from another device, etc.).
+      const now = await refreshLibrary();
+      if (options.onlyIfChanged && !now.code) return { code: null, items: [], updated: null };
       // Once files go to R2, what is still in Vercel Blob is sent again (moved over).
       const moved = libraryState()?.store === 'r2';
       const before = new Map((libraryState()?.items ?? []).filter((i) => !moved || (i.file.startsWith('r2:') && (!i.ink || i.ink.startsWith('r2:')))).map((i) => [i.id, i]));
@@ -926,7 +1066,7 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
         const list = chosen.flatMap((c) => items.get(c.meta.id) ?? []);
         const res = await post<{ code: string; size: number; updated: number; store?: 'blob' | 'r2'; collab?: boolean }>('library', { by, items: list });
         if (gen !== generation) return; // stopped meanwhile
-        state = { code: res.code, items: list, updated: res.updated, size: res.size, skipped, store: res.store, collab: res.collab };
+        state = { code: res.code, items: list, updated: res.updated, size: res.size, skipped, failed: sending?.failed || undefined, store: res.store, collab: res.collab };
         keepLibrary(state);
       };
       const work = chosen.filter((c) => !fresh(c));
@@ -997,6 +1137,7 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
           finish(c);
         } catch (err) {
           if (err instanceof ShareError && (err.code === 'signed_out' || err.code === 'offline')) throw err;
+          console.warn('share: failed to send document:', c.meta.name, err);
           sending!.failed++;
           sending!.done++;
         }
@@ -1010,6 +1151,10 @@ export function publishLibrary(options: { onlyIfChanged?: boolean } = {}) {
       });
       if (gen !== generation) return libraryState() ?? { code: null, items: [], updated: null };
       if (unsent || sends === quick) await send();
+      else if (state && (state.failed ?? 0) !== (sending?.failed ?? 0)) {
+        state = { ...state, failed: sending?.failed || undefined };
+        keepLibrary(state);
+      }
       if (sending?.failed) schedule(GAP); // the ones that failed get another go
       return state!;
     } finally {
@@ -1104,6 +1249,7 @@ export function startSharing() {
   }
 
   let lastTake = 0;
+  let recheckedEnded = false;
   const look = () => {
     if (document.visibilityState !== 'visible') return;
     // The owner of a both-ways library looks for what followers wrote.
@@ -1111,11 +1257,14 @@ export function startSharing() {
       lastTake = Date.now();
       void takeFromFollowers().catch(() => undefined);
     }
-    const live = getFollows().filter((f) => !f.ended);
-    if (!live.length) return;
-    if (Date.now() - lastCheck < CHECK) return;
+    const all = getFollows();
+    const shouldRecheckEnded = !recheckedEnded && all.some((f) => f.ended);
+    const live = all.filter((f) => !f.ended);
+    if (!live.length && !shouldRecheckEnded) return;
+    if (!shouldRecheckEnded && Date.now() - lastCheck < CHECK) return;
     lastCheck = Date.now();
-    void checkFollows();
+    if (shouldRecheckEnded) recheckedEnded = true;
+    void checkFollows({ recheckEnded: shouldRecheckEnded });
   };
   window.setTimeout(look, 4000);
   window.setInterval(look, 15_000);

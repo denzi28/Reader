@@ -566,4 +566,7 @@ export const trLibrary: Record<string, string> = {
   "Later": "Sonra",
   "Show less": "Daha az",
   "Notifications": "Bildirimler",
+  "{what} could not be sent. Tap Send now to try again.": "{what} gönderilemedi. Tekrar denemek için Şimdi gönder’e dokun.",
+  "document could not be downloaded": "belge indirilemedi",
+  "documents could not be downloaded": "belge indirilemedi",
 };
